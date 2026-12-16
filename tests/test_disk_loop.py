@@ -30,12 +30,15 @@ class StaticCameraTests(unittest.TestCase):
 
 @unittest.skipUnless(GPU_AVAILABLE, 'CuPy and CUDA required')
 class DiskLoopTests(unittest.TestCase):
+    integrator_options = ()
+
     @classmethod
     def setUpClass(cls):
         options = ('-use_fast_math', f'-I{ROOT / "krnls"}', '-DDISK_COEFFICIENTS',
-                   '-DNO_DEPTH_JITTER', '-DNO_BKGD_DOPPLER')
-        cls.normal = cp.RawModule(code='#include "disk.cu"', options=options)
-        cls.loop = cp.RawModule(code='#include "disk.cu"', options=options + ('-DDISK_LOOP',))
+                   '-DNO_DEPTH_JITTER', '-DNO_BKGD_DOPPLER') + cls.integrator_options
+        source = (ROOT / 'krnls/disk.cu').read_text(encoding='utf-8')
+        cls.normal = cp.RawModule(code=source, options=options)
+        cls.loop = cp.RawModule(code=source, options=options + ('-DDISK_LOOP',))
         cls.normal.compile()
         cls.loop.compile()
 
@@ -49,9 +52,9 @@ class DiskLoopTests(unittest.TestCase):
             disk[..., 2] *= 1 + .8 * np.sin(3 * phi)
         return disk
 
-    def render(self, a, b=None, time=7., period=40., epoch=0., step=.005, colored=False):
-        # A radial equatorial ray admits an independent analytic delay integral.
-        sky = create_texture_array_2d(cp.zeros((2, 4, 4), cp.float32), 4, (1, 1, 1, 1))
+    def render(self, a, b=None, time=7., period=40., epoch=0., step=.005, colored=False,
+               impact=0., background=0.):
+        sky = create_texture_array_2d(cp.full((2, 4, 4), background, cp.float32), 4, (1, 1, 1, 1))
         ta = create_texture_array_3d(cp.asarray(a), 4, (0, 0, 1, 1, 1))
         tb = create_texture_array_3d(cp.asarray(b), 4, (0, 0, 1, 1, 1)) if b is not None else None
         lut = np.ones((2, 256, 4), np.float32)
@@ -61,7 +64,11 @@ class DiskLoopTests(unittest.TestCase):
         color = create_texture_array_2d(cp.asarray(lut), 4, (1, 1, 1, 1))
         out_tex, out_surface = create_texture_surface_union_2d(cp.zeros((1, 1, 4), cp.float32), 4, (1, 1, 0, 1))
         args = [np.uint64(out_surface.ptr), np.uint64(sky.ptr), np.uint64(ta.ptr), np.uint64(color.ptr)]
-        args += [np.float32(v) for v in (time, 40, 0, 0, -1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0)]
+        # At the static observer, impact parameter = r * n(r) * sin(angle).
+        n = (1 + .5/40)**3 / (1 - .5/40)
+        s = impact / (40*n)
+        c = np.sqrt(1 - s*s)
+        args += [np.float32(v) for v in (time, 40, 0, 0, -c, s, 0, s, c, 0, 0, 0, 1, 0, 0, 0)]
         args += [np.int32(1), np.int32(1)]
         args += [np.float32(v) for v in (1e-8, 1e-8, 2, step)]
         args += [np.int32(100000), np.int32(1)]
@@ -75,6 +82,13 @@ class DiskLoopTests(unittest.TestCase):
         out_tex.ResDesc.cuArr.copy_to(result.reshape(1, 4))
         self.assertTrue(np.isfinite(result).all())
         return result[0, 0, :3]
+
+    def test_capture_and_escape_straddle_photon_sphere(self):
+        vacuum = self.material(emission=0., extinction=0.)
+        critical = 3*np.sqrt(3.)
+        for offset, expected in [(-.003, 0.), (.003, 1.)]:
+            rgb = self.render(vacuum, step=.02, impact=critical+offset, background=1.)
+            np.testing.assert_allclose(rgb, expected, atol=1e-6)
 
     def test_period_closes_with_independent_clouds_and_negative_emission_times(self):
         a = self.material(patterned=True)
@@ -118,6 +132,10 @@ class DiskLoopTests(unittest.TestCase):
         fine = np.max(np.abs(self.render(a, b, .1) - self.render(a, b, -.1)))
         self.assertLess(float(fine), float(coarse)*.65 + 8e-6)
         self.assertLess(float(fine), .01)
+
+
+class VerletDiskLoopTests(DiskLoopTests):
+    integrator_options = ('-DUSE_VERLET',)
 
 
 if __name__ == '__main__':

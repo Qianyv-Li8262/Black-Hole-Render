@@ -175,6 +175,8 @@ class GpuRenderer:
         compile_opts = [f"-DDISK_HALF_EXTENT={self.disk_extent}f", "-use_fast_math", f"-I{BASE_PATH / 'krnls'}", "-lineinfo"]
         if cfg.USE_RK4:
             compile_opts.append("-DUSE_RK4")
+        elif getattr(cfg, "USE_VERLET", True):
+            compile_opts.append("-DUSE_VERLET")
         if cfg.NO_DEPTH_JITTER or self.disk_loop:
             compile_opts.append("-DNO_DEPTH_JITTER")
         if cfg.RAND_SAMP_DISK:

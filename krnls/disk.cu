@@ -250,6 +250,26 @@ __device__ __forceinline__ float3 rgb_three_line_frequency_shift(float3 rgb, flo
 #include "scatter/scatter_sh.cuh"
 #endif
 
+#if defined(USE_VERLET) + defined(USE_RK2) + defined(USE_RK4) > 1
+#error "Select only one disk integrator"
+#endif
+
+#ifdef USE_VERLET
+// In optical parameter s, dx/ds = p and dp/ds = grad(n^2)/2 = force * x.
+// Cache the endpoint for the next kick and for ds/dlambda = (1+u)^-4.
+static __device__ __forceinline__ void verlet_geometry(float r, float &inv4, float &n, float &force)
+{
+    float u = 0.5f / r;
+    float b = 1.0f + u;
+    float b2 = b * b;
+    float b4 = b2 * b2;
+    float t = r - 0.5f;
+    inv4 = 1.0f / b4;
+    n = b2 * b / (1.0f - u);
+    force = -b4 * b * (2.0f - u) / (t * t * t);
+}
+#endif
+
 extern "C" __global__ void
 blackholekernel(cudaSurfaceObject_t raw_img, cudaTextureObject_t tex_obj, cudaTextureObject_t prebaked_disk,
                 cudaTextureObject_t lut_color, const float time, const float cam_pos_x, const float cam_pos_y,
@@ -340,10 +360,18 @@ blackholekernel(cudaSurfaceObject_t raw_img, cudaTextureObject_t tex_obj, cudaTe
         float upl = 1.0f + u;
         float umi = 1.0f - u;
         float factor = upl / umi;
-        float n = upl * upl * upl / umi;
         float3 d = normalize(tmp1.x * e1_fwd + tmp1.y * e2_right + tmp1.z * e3_up - 1.0f * e0);
 #ifndef NO_DEPTH_JITTER
         cam_pos = cam_pos + d * (depth_jitter * fmaxf((r - 1.5f), 0.0f) / 10.0f * step);
+#ifdef USE_VERLET
+        r = length(cam_pos);
+#endif
+#endif
+#ifdef USE_VERLET
+        float inv4, n, force;
+        verlet_geometry(r, inv4, n, force);
+#else
+        float n = upl * upl * upl / umi;
 #endif
         float3 p = d * n;
         float3 p_init = p;
@@ -432,16 +460,8 @@ blackholekernel(cudaSurfaceObject_t raw_img, cudaTextureObject_t tex_obj, cudaTe
             umi = 1.0f - u;
             n = upl * upl * upl / umi;
             p = normalize(p) * n;
-#else // This is the RK2 method
-      // step 1
-            float rmhalf = r - 0.5f;
-            float g = -upl * (2.0f - u) / (rmhalf * rmhalf * rmhalf);
-            float uplsq = upl * upl;
-            float uu = 1.0f / (uplsq * uplsq);
-            float3 k11 = p * uu;
-            float3 k12 = g * cam_pos;
-            // float k_t1 = uplsq/(umi*umi);
-
+#else
+            // RK2 and Verlet share the same affine step budget, including inside the disk.
             bool in_disk_volume = (r > 4.5f && r < 37.0f && fabsf(cam_pos.z) < (DISK_HALF_EXTENT + 0.5f));
             float zone_multiplier = in_disk_volume ? (0.05f + 0.15f * (cam_pos.z * cam_pos.z * 0.25f)) : 1.0f;
             float current_step = step * fminf(50.0f, fmaxf(0.005f, r - 0.54f)) * zone_multiplier;
@@ -450,6 +470,28 @@ blackholekernel(cudaSurfaceObject_t raw_img, cudaTextureObject_t tex_obj, cudaTe
             float ps_multiplier = 0.05f + 0.95f * (dist_to_ps / (dist_to_ps + 0.12f));
             current_step *= ps_multiplier;
 #endif
+
+#ifdef USE_VERLET
+            float h = current_step * inv4;
+            float3 p_half = fma_3s3(cam_pos, 0.5f * h * force, p);
+            cam_pos = fma_3s3(p_half, h, cam_pos);
+            r = length(cam_pos);
+            if (r < 0.55f)
+                break;
+
+            float n0 = n;
+            verlet_geometry(r, inv4, n, force);
+            p = fma_3s3(cam_pos, 0.5f * h * force, p_half);
+            // Discrete optical action: chord kinetic term + trapezoidal n^2 term.
+            delta_t += 0.25f * h * (2.0f * (p_half * p_half) + n0 * n0 + n * n);
+#else // RK2 (also the fallback for callers without an integrator macro)
+            // step 1
+            float rmhalf = r - 0.5f;
+            float g = -upl * (2.0f - u) / (rmhalf * rmhalf * rmhalf);
+            float uplsq = upl * upl;
+            float uu = 1.0f / (uplsq * uplsq);
+            float3 k11 = p * uu;
+            float3 k12 = g * cam_pos;
 
             // step 2
             float stephalf = current_step * 0.5f;
@@ -475,6 +517,7 @@ blackholekernel(cudaSurfaceObject_t raw_img, cudaTextureObject_t tex_obj, cudaTe
             umi = 1.0f - u;
             n = upl * upl * upl / umi;
             p = normalize(p) * n;
+#endif
 #endif
 #ifdef RAND_SAMP_DISK
             float rand = rand_float(pcg_hash(pixel_idx ^ pcg_hash(pixel_idy ^ pcg_hash(s ^ pcg_hash(i)))));

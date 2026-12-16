@@ -56,7 +56,9 @@ bloom_kernel_path   = 'krnls/bloom.cu'
 output_dir          = 'output_frames'
 
 # ========== 编译开关 ==========
-# USE_RK4: 开启后渲染速度提升4-5倍,但吸积盘风格有差异,且存在采样伪影
+# CUDA 默认用 Verlet，沿用 RK2 的盘内步长。两项都关时用 RK2。
+# USE_RK4 优先，保留原来的 5 倍步长。CPU 忽略 USE_VERLET。
+USE_VERLET        = True
 USE_RK4           = False
 NO_DEPTH_JITTER   = True
 RAND_SAMP_DISK    = True

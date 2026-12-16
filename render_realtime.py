@@ -94,6 +94,10 @@ include_dir = os.path.dirname(os.path.abspath(kernel_path))
 compile_opts = [f'-DDISK_HALF_EXTENT={disk_extent}f', '-use_fast_math',
                 f'-I{os.path.join(base_path, "krnls")}', '-lineinfo',
                 '-DNO_DEPTH_JITTER', '-DRAND_SAMP_DISK']
+if cfg.USE_RK4:
+    compile_opts.append('-DUSE_RK4')
+elif getattr(cfg, 'USE_VERLET', True):
+    compile_opts.append('-DUSE_VERLET')
 if disk_coefficients:
     compile_opts.append('-DDISK_COEFFICIENTS')
 if getattr(cfg, 'OPACITY_CHANGE', False):

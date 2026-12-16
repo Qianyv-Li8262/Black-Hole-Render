@@ -125,6 +125,8 @@ with open(_trace_src, "r", encoding="utf-8") as f:
 compile_opts = [f'-DDISK_HALF_EXTENT={disk_extent}f', '-use_fast_math', f'-I{os.path.join(base_path, "krnls")}', '-lineinfo']
 if USE_RK4:
     compile_opts.append('-DUSE_RK4')
+elif getattr(cfg, 'USE_VERLET', True):
+    compile_opts.append('-DUSE_VERLET')
 if NO_DEPTH_JITTER:
     compile_opts.append('-DNO_DEPTH_JITTER')
 if RAND_SAMP_DISK:
