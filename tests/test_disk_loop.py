@@ -53,7 +53,7 @@ class DiskLoopTests(unittest.TestCase):
         return disk
 
     def render(self, a, b=None, time=7., period=40., epoch=0., step=.005, colored=False,
-               impact=0., background=0.):
+               impact=0., background=0., view_sine=None, pole=False, maxstep=100000):
         sky = create_texture_array_2d(cp.full((2, 4, 4), background, cp.float32), 4, (1, 1, 1, 1))
         ta = create_texture_array_3d(cp.asarray(a), 4, (0, 0, 1, 1, 1))
         tb = create_texture_array_3d(cp.asarray(b), 4, (0, 0, 1, 1, 1)) if b is not None else None
@@ -66,12 +66,15 @@ class DiskLoopTests(unittest.TestCase):
         args = [np.uint64(out_surface.ptr), np.uint64(sky.ptr), np.uint64(ta.ptr), np.uint64(color.ptr)]
         # At the static observer, impact parameter = r * n(r) * sin(angle).
         n = (1 + .5/40)**3 / (1 - .5/40)
-        s = impact / (40*n)
+        s = impact / (40*n) if view_sine is None else view_sine
         c = np.sqrt(1 - s*s)
-        args += [np.float32(v) for v in (time, 40, 0, 0, -c, s, 0, s, c, 0, 0, 0, 1, 0, 0, 0)]
+        axes = (40, 0, 0, -c, s, 0, s, c, 0, 0, 0, 1)
+        if pole:
+            axes = (0, 0, 40, 0, s, -c, 0, c, s, -1, 0, 0)
+        args += [np.float32(v) for v in (time, *axes, 0, 0, 0)]
         args += [np.int32(1), np.int32(1)]
         args += [np.float32(v) for v in (1e-8, 1e-8, 2, step)]
-        args += [np.int32(100000), np.int32(1)]
+        args += [np.int32(maxstep), np.int32(1)]
         if tb is not None:
             args += [np.uint64(tb.ptr), np.float32(period), np.float32(20), np.float32(epoch)]
         args += [np.int32(1)]
@@ -136,6 +139,70 @@ class DiskLoopTests(unittest.TestCase):
 
 class VerletDiskLoopTests(DiskLoopTests):
     integrator_options = ('-DUSE_VERLET',)
+
+
+class KerrZeroSpinTests(DiskLoopTests):
+    integrator_options = ('-DUSE_KERR', '-DKERR_A=0.0f')
+
+    def test_equatorial_capture_edges_and_axis(self):
+        vacuum = self.material(emission=0., extinction=0.)
+        for a in (-.99, .99):
+            options = ('-use_fast_math', f'-I{ROOT / "krnls"}', '-DDISK_COEFFICIENTS',
+                       '-DNO_DEPTH_JITTER', '-DNO_BKGD_DOPPLER', '-DUSE_KERR', f'-DKERR_A=({a}f)')
+            source = (ROOT / 'krnls/disk.cu').read_text(encoding='utf-8')
+            self.normal = cp.RawModule(code=source, options=options)
+            r = 41+(1-a*a)/160
+            G = r*r+a*a+2*a*a/r
+            alpha = np.sqrt((r*r-2*r+a*a)/G)
+            omega = 2*a/(r*G)
+            for sign in (-1, 1):
+                # Double root of the equatorial radial potential.
+                rp = 2*(1+np.cos(2/3*np.arccos(-sign*a)))
+                for offset, expected in [(-.005, 0.), (.005, 1.)]:
+                    L = a+sign*(rp**1.5+offset)
+                    sine = -alpha*L/((1-omega*L)*np.sqrt(G))
+                    with self.subTest(a=a, L=L):
+                        rgb = self.render(vacuum, step=.02, view_sine=sine, background=1.)
+                        np.testing.assert_allclose(rgb, expected, atol=1e-6)
+            for sine, expected in [(0., 0.), (.2, 1.)]:
+                rgb = self.render(vacuum, step=.02, view_sine=sine, pole=True, background=1.)
+                np.testing.assert_allclose(rgb, expected, atol=1e-6)
+            np.testing.assert_array_equal(self.render(vacuum, view_sine=.2, background=1., maxstep=1), 0.)
+
+    def test_signed_isco_and_negative_phi_kepler_law(self):
+        probe = r'''
+        extern "C" __global__ void orbit(float *out) {
+            float a = KERR_A;
+            float rho = kerr_inner_radius();
+            float r = rho+1.0f+(1.0f-a*a)*0.25f/rho;
+            float td, pd, beta;
+            kerr_orbit(r,0.0f,rho,&td,&pd,&beta);
+            out[0] = r;
+            out[1] = -pd/td;
+            out[2] = beta;
+            float3 q, v;
+            float e, L, Q;
+            kerr_launch(make_float3(rho,0,0),make_float3(0,1,0),&q,&v,&e,&L,&Q);
+            out[3] = e;
+            out[4] = td*e+pd*L;
+        }
+        '''
+        source = (ROOT / 'krnls/disk.cu').read_text(encoding='utf-8') + probe
+        out = cp.empty(5, cp.float32)
+        for a in (-.99, 0., .99):
+            options = ('-use_fast_math', f'-I{ROOT / "krnls"}', '-DUSE_KERR', f'-DKERR_A=({a}f)')
+            cp.RawModule(code=source, options=options).get_function('orbit')((1,), (1,), (out,))
+            r, omega, beta, energy, local_energy = out.get().astype(float)
+            # Independent marginal-stability condition for the negative-phi branch.
+            self.assertAlmostEqual(r*r - 6*r - 8*a*np.sqrt(r) - 3*a*a, 0., delta=2e-5)
+            self.assertAlmostEqual(omega, -1/(r**1.5-a), delta=3e-7)
+            self.assertTrue(-1 < beta < 0)
+            self.assertGreater(local_energy, 0.)
+            if a < 0:
+                self.assertLess(r, 2.)
+                self.assertLess(energy, 0.)
+            if a > 0:
+                self.assertGreater(r, 6.)
 
 
 if __name__ == '__main__':

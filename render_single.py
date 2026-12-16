@@ -55,7 +55,8 @@ camera_motion = getattr(cfg, 'CAMERA_MOTION', 'free_fall')
 if camera_motion not in ('free_fall', 'static'):
     raise ValueError('CAMERA_MOTION must be free_fall or static')
 camera_class = StaticCamera if camera_motion == 'static' else FreeFallCamera
-camera = camera_class(cam_pos_init, (vx, vy, vz), (fwd, right, up), start_t)
+spin = float(cfg.KERR_A) if getattr(cfg, 'USE_KERR', False) else None
+camera = camera_class(cam_pos_init, (vx, vy, vz), (fwd, right, up), start_t, spin=spin)
 loop_period = float(cfg.DISK_LOOP_PERIOD)
 loop_reference_time = float(getattr(cfg, 'DISK_LOOP_REFERENCE_TIME', 20.0))
 loop_epoch = float(getattr(cfg, 'DISK_LOOP_EPOCH', 0.0))
@@ -123,7 +124,9 @@ _trace_src = os.path.join(base_path, kernel_path)
 with open(_trace_src, "r", encoding="utf-8") as f:
     cuda_source = f.read()
 compile_opts = [f'-DDISK_HALF_EXTENT={disk_extent}f', '-use_fast_math', f'-I{os.path.join(base_path, "krnls")}', '-lineinfo']
-if USE_RK4:
+if spin is not None:
+    compile_opts.extend(('-DUSE_KERR', f'-DKERR_A=({spin}f)'))
+elif USE_RK4:
     compile_opts.append('-DUSE_RK4')
 elif getattr(cfg, 'USE_VERLET', True):
     compile_opts.append('-DUSE_VERLET')
@@ -248,6 +251,8 @@ kernel_args = (
     cp.int32(SSAA_COUNT),                   # jitternum
     cp.int32(1),                            # frames
 )
+if spin is not None and camera_motion == 'static':
+    kernel_args = kernel_args[:17] + tuple(np.float32(v) for v in camera.velocity) + kernel_args[20:]
 if disk_loop:
     # Insert before frames, preserving existing camera argument indices and [-1].
     kernel_args = kernel_args[:-1] + (cp.uint64(tex_prebaked_b.ptr), cp.float32(loop_period),
@@ -332,7 +337,8 @@ manifest_path = start_manifest(output_dir, 'single_gpu', cfg,
                                 'frame_interval': 'camera_proper_time',
                                 'disk_loop': {'enabled': disk_loop, 'period': loop_period,
                                               'reference_time': loop_reference_time, 'epoch': loop_epoch,
-                                              'clock': 'retarded_schwarzschild_coordinate_time',
+                                              'clock': ('retarded_kerr_coordinate_time' if spin is not None
+                                                        else 'retarded_schwarzschild_coordinate_time'),
                                               'fixed_depth_sampling': disk_loop or NO_DEPTH_JITTER},
                                 'start_frame': start_frame})
 try:
@@ -373,7 +379,7 @@ try:
               f"r={np.linalg.norm(camera.position):.4f} "
               f"beta={np.linalg.norm(camera.velocity):.6f}")
         if render_idx < total_frames and not update_after_frame(camera, kernel_args_dynamic, render_idx, d_tau):
-            print('相机已接近视界（r=0.55），停止后续帧渲染。')
+            print(f'相机已接近视界（ρ={camera.stop_radius:g}），停止后续帧渲染。')
             break
 
 

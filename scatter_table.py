@@ -27,7 +27,7 @@ def digest(path):
 def solver_revision():
     h = hashlib.sha256()
     for name in ("krnls/scatter/bake.cu", "krnls/scatter/bake_ray.cuh", "krnls/scatter/scatter_sh.cuh", "krnls/disk.cu",
-                 "krnls/radiative_transfer.h", "krnls/cuda_vec_math_utils.cuh"):
+                 "krnls/kerr.cuh", "krnls/radiative_transfer.h", "krnls/cuda_vec_math_utils.cuh"):
         h.update((ROOT / name).read_text(encoding="utf8").encode())
     return h.hexdigest()
 
@@ -42,6 +42,12 @@ def scene_settings(cfg, *, include_disk_hashes=True):
     scene = dict(color_sha256=digest(ROOT / cfg.color_lut_path),
                  vertical_half_extent=disk_half_extent(disk), loop_period=period,
                  rgb_shift=bool(getattr(cfg, "ACCRE_DISK_DOPPLER_FOLLOW_BKGD", False)))
+    if getattr(cfg, "USE_KERR", False):
+        spin = float(cfg.KERR_A)
+        if not -1 <= spin <= 1:
+            raise ValueError("KERR_A must be in [-1, 1]")
+        scene["kerr_a"] = spin
+        scene["kerr_disk"] = "negative-phi-isco-v1"
     if include_disk_hashes:
         scene["disk_sha256"] = digest(disk)
     if period:
@@ -132,6 +138,9 @@ def configured_table(cfg, *, enabled=None):
     baked_scene = info["scene"]
     if not check_disk_hashes:
         baked_scene = {key: value for key, value in baked_scene.items() if key not in {"disk_sha256", "disk_b_sha256"}}
-    if baked_scene != scene_settings(cfg, include_disk_hashes=check_disk_hashes):
+    current_scene = scene_settings(cfg, include_disk_hashes=check_disk_hashes)
+    if baked_scene.get("kerr_a") != current_scene.get("kerr_a"):
+        raise ValueError("Scatter table has a different metric or spin. Bake a matching table or disable scatter.")
+    if baked_scene != current_scene:
         raise ValueError("Scatter table belongs to different disk, LUT, or loop settings")
     return ScatterTable(info, array)

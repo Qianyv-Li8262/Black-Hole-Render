@@ -86,7 +86,9 @@ class ScatterHarmonicsTests(unittest.TestCase):
                     '--resume-latest', '--epochs', '2', '--output']
             tables = {}
             with patch.object(cfg, 'offline', settings, create=True):
-                for mode in ('verlet', 'rk2', 'rk4'):
+                for mode in ('verlet', 'rk2', 'rk4', 'kerr'):
+                    settings.USE_KERR = mode == 'kerr'
+                    settings.KERR_A = 0.0
                     settings.USE_RK4 = mode == 'rk4'
                     settings.USE_VERLET = mode != 'rk2'
                     with patch('sys.argv', argv + [str(root / mode)]):
@@ -97,12 +99,18 @@ class ScatterHarmonicsTests(unittest.TestCase):
                     self.assertEqual(info['truncated_rays'], 0)
                     tables[mode] = np.load(folder / 'table.npy').astype(np.float32)
                     self.assertGreater(float(tables[mode].max()), 0.)
+                settings.KERR_A = .99
+                with patch('sys.argv', argv + [str(root / 'kerr')]):
+                    with self.assertRaisesRegex(ValueError, 'Resume settings differ'):
+                        main()
+                settings.USE_KERR = False
                 settings.USE_RK4 = False
                 with patch('sys.argv', argv + [str(root / 'rk2')]):
                     with self.assertRaisesRegex(ValueError, 'Cannot resume rk2.*verlet'):
                         main()
             relative = np.linalg.norm(tables['verlet'] - tables['rk2']) / np.linalg.norm(tables['rk2'])
             self.assertLess(relative, .01)
+            self.assertLess(np.linalg.norm(tables['kerr'] - tables['rk2']) / np.linalg.norm(tables['rk2']), .01)
 
     def test_lookup_matches_angular_thomson_integral_for_each_rgb_channel(self):
         q = quadrature(256, 2)

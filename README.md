@@ -60,7 +60,29 @@ first frame was 3.52 on the 8-bit RGB scale.
 - **三维数组与查表。** 烘焙器将吸积盘按半径、高度和方位角离散成规则网格。当前系数材质的每个体素存放消光系数、温度、发光强度和一个保留通道。渲染时按采样位置访问三维纹理，由硬件线性插值，以常数次查表取代每个采样点重复计算噪声和盘体包络。设三轴采样数为 `Nr`、`Nz`、`Nφ`，单份 float32 纹理占 `16 × Nr × Nz × Nφ` 字节。示例的 `256×64×512` 每份占 32 MiB，默认的 `512×128×1024` 每份占 1 GiB。A/B 多存一份独立纹理，并在盘内取样时读取两份。降低网格分辨率会减少烘焙和显存开销，同时损失细小纹理。 [烘焙器](tools/prebake_native34.py) · [CUDA 纹理采样](krnls/disk.cu)
 - **数值积分与采样。** 每个像素从相机反向追踪光线。积分器保留当前位置、动量、传播时间和累计的光学量，每条光线的状态占常数空间。CUDA 渲染入口默认用速度 Verlet 推进光线，复用上一步终点的径向力，用半步动量和两端的折射率累计光程。它与 RK2 共用自适应步长规则，在盘内缩小步长以减少混叠。对宽 `W`、高 `H`、每像素 `S` 个样本、每条光线最多 `K` 步的图像，单帧光线推进工作的上界是 `O(W × H × S × K)`。提高采样数有助于降低像素噪声，缩小步长有助于解析沿光线的变化，两者都会增加工作量。 [光线积分核](krnls/disk.cu) · [分段辐射传输](krnls/radiative_transfer.h)
 
-在 `cfg/offline.py` 中设置 `USE_VERLET=True`、`USE_RK4=False` 启用 CUDA Verlet。两个开关都关闭时用 RK2。`USE_RK4=True` 优先，保留原 RK4 的 5 倍步长，盘内采样也会变稀。CPU 忽略 `USE_VERLET`，混合渲染时若要让两端都用 RK2，请关闭两个开关。直接编译 `disk.cu` 时可任选一个宏 `USE_VERLET`、`USE_RK2` 或 `USE_RK4`，省略时沿用 RK2。
+施瓦西模式下，在 `cfg/offline.py` 中设置 `USE_VERLET=True`、`USE_RK4=False` 启用 CUDA Verlet。两个开关都关闭时用 RK2。`USE_RK4=True` 优先，保留原 RK4 的 5 倍步长，盘内采样也会变稀。CPU 忽略 `USE_VERLET`，混合渲染时若要让两端都用 RK2，请关闭两个开关。直接编译 `disk.cu` 时可任选一个宏 `USE_VERLET`、`USE_RK2` 或 `USE_RK4`，省略时沿用 RK2。
+
+### Kerr 外部光追（CUDA）
+
+在 `cfg/offline.py` 设置 `USE_KERR=True` 和 `KERR_A=-0.99`，或在编译时传入 `-DUSE_KERR -DKERR_A=(-0.99f)`。自旋范围为 [-1, 1]。单卡、混合渲染的 GPU 线程、实时预览和散射烘焙均支持此开关。关闭后恢复施瓦西。Kerr 模式不使用 CPU 光追或施瓦西积分器开关。
+
+沿用旧盘的负 φ 旋转方向。正自旋指向 +z，盘的角动量指向 −z。赤道角速度为 `Ω = -1/(r^(3/2) - a)`，着色时按各自发光时刻采样 `φ - Ωt`。下表用 M=1，内缘取[最内稳定圆轨道](https://academic.oup.com/mnras/article/531/1/1884/7667944)。
+
+| KERR_A | 盘相对自旋 | 内缘 BL 半径 | 内缘准各向同性半径 | 内缘 Ω |
+|---:|---|---:|---:|---:|
+| −0.99 | 顺行 | 1.45450 | 0.44327 | −0.36441 |
+| 0 | 无自旋 | 6.00000 | 4.94949 | −0.06804 |
+| +0.99 | 逆行 | 8.97186 | 7.97124 | −0.03864 |
+
+相机位置和材质仍用准各向同性坐标，球半径 ρ 与 Boyer–Lindquist 半径满足 `r=ρ+1+(1-a²)/(4ρ)`。盘纹理和散射网格用柱半径，将内缘到 35 的范围线性映射到 [0,1]。保留预烘焙云团、温度和发光剖面，厚盘在同一柱半径上使用相同角速度，并按当地度规归一化流体四速度。这是材质近似，未重算 Kerr 薄盘的能量耗散。
+
+推进使用 [Kerr 外部零测地线方程](https://arxiv.org/abs/1910.12881)。盘区采用速度 Verlet，盘外用四阶 Runge–Kutta–Nyström 并限制入盘步长。到达外视界 `r₊=1+sqrt(1-a²)` 时只保留已累积的前景光，只有逃逸光线采样星空。示例使用 `step=0.02`、`maxstep=32000`，极端自旋和临界光线可能需要更大的步数预算。
+
+首次试跑可设置 `OPEN_SCATTER=False`。需要散射时按当前自旋单独烘焙，并将 `SCATTER_TABLE` 指向对应的 `epoch.json`。施瓦西表、不同自旋的表以及不同内缘约定的表不能混用。
+
+```bash
+python bake_scatter.py --grid 64 16 128 --directions 256 --chunk 2048 --epochs 6 --maxstep 32000 --output output_frames/kerr_test --resume-latest
+```
 
 A/B 模式用光线传播时间推算吸积盘的发光时刻，在每个盘内采样点混合两套独立纹理的消光和发光，再沿光线累计。这样循环发生在渲染过程中的材质上，首尾闭合也可以直接用实际输出帧检验。 [延迟时间与周期闭合](docs/disk_loop.md#radiative-transfer-and-closure)
 
@@ -77,7 +99,7 @@ A/B 模式用光线传播时间推算吸积盘的发光时刻，在每个盘内�
 
 ### 局限与改进
 
-- 黑洞采用非旋转的 Schwarzschild 模型。吸积盘使用预烘焙的程序化发光和消光材质，可选固定时刻的未偏振 Thomson 散射表。A/B 循环驱动材质动画，流体演化仍未模拟。
+- CUDA 支持 Schwarzschild 和 Kerr 外部光追，CPU 仅支持 Schwarzschild。吸积盘使用预烘焙的程序化发光和消光材质，可选固定时刻的未偏振 Thomson 散射表。A/B 循环驱动材质动画，流体演化仍未模拟。
 - 烘焙和 A/B 渲染需要 CUDA。闭合示例使用静止相机，CPU 路径支持单纹理渲染。本机编译通过了 AVX-512 路径，实际运行验证覆盖 AVX2 和 CUDA。
 - 进一步评估可用固定机位分别改变积分步长、每像素采样数和纹理分辨率，记录耗时与输出差异。AVX-512 的运行验证需要支持该指令集的机器。
 
@@ -201,12 +223,14 @@ renderers. The default is `7.0`.
 `render_single.py` starts the camera at `cam_pos_init` with initial local
 velocity `(vx, vy, vz)` along camera forward/right/up, in units of c.
 After saving each frame, `update_after_frame(...)` advances a timelike
-Schwarzschild geodesic by `d_tau` of camera proper time and packs the next
+geodesic in the selected metric by `d_tau` of camera proper time and packs the next
 frame's position, velocity, and coordinate time. The first frame uses the
 configured state exactly; zero initial velocity releases the camera from rest.
 The configured viewing axes stay fixed in world coordinates. Transverse initial
 velocity may produce orbital motion or escape, rather than a radial plunge.
-Rendering stops before the existing `r=0.55` cutoff. A `run_*_camera.json`
+In Kerr mode velocities are relative to the local zero-angular-momentum observer.
+A static camera holds its coordinates fixed and must start outside the ergosphere.
+The camera stops 0.05 M outside the horizon in quasi-isotropic radius. A `run_*_camera.json`
 beside the manifest records the state used for every rendered frame.
 This camera motion applies to the single-GPU renderer; the CPU/hybrid frame
 schedulers retain their existing fixed-camera behavior.
@@ -443,7 +467,8 @@ the emitting fluid frame and keeps its RGB chromaticity between events.
 
 Each probe traces disk emission plus the previous complete epoch using midpoint
 volume samples. The bake has its own CUDA integrator and follows the switches in
-`cfg/offline.py`. Verlet is the default and uses the RK2 disk step schedule.
+`cfg/offline.py`. Kerr uses the signed spin and ISCO mapping described above.
+For Schwarzschild, Verlet is the default and uses the RK2 disk step schedule.
 Set both `USE_VERLET` and `USE_RK4` to `False` for RK2. `USE_RK4=True` takes
 precedence and keeps the original fivefold step. The frozen snapshot needs no
 light-delay integration. Changing integrators requires a new bake directory

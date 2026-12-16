@@ -6,7 +6,7 @@ import unittest
 
 import numpy as np
 
-from helpers.camera_motion import FreeFallCamera, camera_basis
+from helpers.camera_motion import FreeFallCamera, StaticCamera, camera_basis
 
 
 class CameraMotionTests(unittest.TestCase):
@@ -94,6 +94,37 @@ class CameraMotionTests(unittest.TestCase):
         for pitch in [-math.pi/2, 0., math.pi/2]:
             basis = np.array(camera_basis(.7, pitch, .4))
             np.testing.assert_allclose(basis @ basis.T, np.eye(3), atol=1e-14)
+
+    def test_kerr_zero_spin_matches_schwarzschild(self):
+        state = ((8., 1., -2.), (-.15, .23, .03), camera_basis(.2, .3, -.4))
+        old = FreeFallCamera(*state)
+        new = FreeFallCamera(*state, spin=0.)
+        for camera in (old, new):
+            camera.advance(5.)
+        np.testing.assert_allclose(new._state, old._state, atol=2e-12, rtol=0)
+        np.testing.assert_allclose(new.velocity, old.velocity, atol=2e-12, rtol=0)
+
+    def test_kerr_equatorial_orbit_and_static_clock(self):
+        for a in (-.99, .99):
+            rho = 10.
+            r = rho + 1 + (1-a*a)/(4*rho)
+            G = r*r+a*a+2*a*a/r
+            alpha = math.sqrt((r*r-2*r+a*a)/G)
+            omega = 2*a/(r*G)
+            rate = 1/(r**1.5+a)
+            speed = (rate-omega)*math.sqrt(G)/alpha
+            camera = FreeFallCamera((rho, 0., 0.), (0., speed, 0.), np.eye(3), spin=a)
+            np.testing.assert_allclose(camera.velocity, [0, speed, 0], atol=1e-14)
+            camera.advance(10.)
+            phase = rate*camera.time
+            np.testing.assert_allclose(camera.position, rho*np.array([math.cos(phase), math.sin(phase), 0.]),
+                                       atol=2e-10, rtol=0)
+            static = StaticCamera((rho, 0., 0.), (0., 0., 0.), np.eye(3), spin=a)
+            static.advance(1.)
+            self.assertAlmostEqual(static.time, 1/math.sqrt(1-2/r))
+            self.assertAlmostEqual(static.velocity[1], -omega*math.sqrt(G)/alpha)
+        with self.assertRaisesRegex(ValueError, 'KERR_A'):
+            FreeFallCamera((10., 0., 0.), (0., 0., 0.), np.eye(3), spin=1.1)
 
 
 if __name__ == '__main__':

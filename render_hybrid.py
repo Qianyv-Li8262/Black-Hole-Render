@@ -173,7 +173,12 @@ class GpuRenderer:
     def _compile_kernels(self) -> None:
         kernel_file = BASE_PATH / cfg.kernel_path
         compile_opts = [f"-DDISK_HALF_EXTENT={self.disk_extent}f", "-use_fast_math", f"-I{BASE_PATH / 'krnls'}", "-lineinfo"]
-        if cfg.USE_RK4:
+        if getattr(cfg, "USE_KERR", False):
+            spin = float(cfg.KERR_A)
+            if not -1 <= spin <= 1:
+                raise ValueError("KERR_A must be in [-1, 1]")
+            compile_opts.extend(("-DUSE_KERR", f"-DKERR_A=({spin}f)"))
+        elif cfg.USE_RK4:
             compile_opts.append("-DUSE_RK4")
         elif getattr(cfg, "USE_VERLET", True):
             compile_opts.append("-DUSE_VERLET")
@@ -542,6 +547,8 @@ def main() -> int:
         loop_period, loop_reference_time, loop_epoch = disk_loop_settings()
     except ValueError as error:
         parser.error(str(error))
+    if args.use_cpu and getattr(cfg, 'USE_KERR', False):
+        parser.error('Kerr tracing requires CUDA workers. Omit --use-cpu.')
     if args.use_cpu and scatter_enabled(cfg):
         parser.error('Scatter tables require GPU workers')
     if loop_period > 0 and args.use_cpu:
@@ -578,10 +585,11 @@ def main() -> int:
             "gpu_ids": gpu_ids,
             "cpu_accelerator_cores": args.cpu_cores if args.use_cpu else 0,
             "camera_motion": "fixed",
-            "frame_interval": "schwarzschild_coordinate_time",
+            "frame_interval": "kerr_coordinate_time" if getattr(cfg, "USE_KERR", False) else "schwarzschild_coordinate_time",
             "disk_loop": {"enabled": loop_period > 0, "period": loop_period,
                           "reference_time": loop_reference_time, "epoch": loop_epoch,
-                          "clock": "retarded_schwarzschild_coordinate_time",
+                          "clock": ("retarded_kerr_coordinate_time" if getattr(cfg, "USE_KERR", False)
+                                    else "retarded_schwarzschild_coordinate_time"),
                           "fixed_depth_sampling": loop_period > 0 or cfg.NO_DEPTH_JITTER},
         },
     )

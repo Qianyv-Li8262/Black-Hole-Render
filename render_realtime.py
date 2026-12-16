@@ -94,7 +94,12 @@ include_dir = os.path.dirname(os.path.abspath(kernel_path))
 compile_opts = [f'-DDISK_HALF_EXTENT={disk_extent}f', '-use_fast_math',
                 f'-I{os.path.join(base_path, "krnls")}', '-lineinfo',
                 '-DNO_DEPTH_JITTER', '-DRAND_SAMP_DISK']
-if cfg.USE_RK4:
+if getattr(cfg, 'USE_KERR', False):
+    spin = float(cfg.KERR_A)
+    if not -1 <= spin <= 1:
+        raise ValueError('KERR_A must be in [-1, 1]')
+    compile_opts.extend(('-DUSE_KERR', f'-DKERR_A=({spin}f)'))
+elif cfg.USE_RK4:
     compile_opts.append('-DUSE_RK4')
 elif getattr(cfg, 'USE_VERLET', True):
     compile_opts.append('-DUSE_VERLET')
@@ -189,6 +194,7 @@ tex_group = cp.array(tex_ptrs, dtype=cp.uint64)
 bloom_threshold = np.float32(getattr(cfg, 'BLOOM_THRESHOLD', 7.0))
 
 block_x, block_y = 32, 8
+ray_step, ray_budget = (cfg.step, cfg.maxstep) if getattr(cfg, 'USE_KERR', False) else (0.1, 2000)
 grid_x = (w + block_x - 1) // block_x
 grid_y = (h + block_y - 1) // block_y
 
@@ -334,7 +340,7 @@ while not window.should_close():
                 cp.float32(up[0]), cp.float32(up[1]), cp.float32(up[2]),
                 *beta,
                 cp.int32(w), cp.int32(h),
-                cp.float32(physwidth), cp.float32(physheight), cp.float32(focal_length), cp.float32(0.1), cp.int32(2000), cp.int32(jitnum), cp.int32(frames)
+                cp.float32(physwidth), cp.float32(physheight), cp.float32(focal_length), cp.float32(ray_step), cp.int32(ray_budget), cp.int32(jitnum), cp.int32(frames)
             )
             if disk_loop:
                 # Same ABI and retarded-time turnover as the offline renderer.

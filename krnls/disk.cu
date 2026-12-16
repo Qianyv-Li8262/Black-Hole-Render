@@ -250,11 +250,13 @@ __device__ __forceinline__ float3 rgb_three_line_frequency_shift(float3 rgb, flo
 #include "scatter/scatter_sh.cuh"
 #endif
 
-#if defined(USE_VERLET) + defined(USE_RK2) + defined(USE_RK4) > 1
+#ifdef USE_KERR
+#include "kerr.cuh"
+#elif defined(USE_VERLET) + defined(USE_RK2) + defined(USE_RK4) > 1
 #error "Select only one disk integrator"
 #endif
 
-#ifdef USE_VERLET
+#if defined(USE_VERLET) && !defined(USE_KERR)
 // In optical parameter s, dx/ds = p and dp/ds = grad(n^2)/2 = force * x.
 // Cache the endpoint for the next kick and for ds/dlambda = (1+u)^-4.
 static __device__ __forceinline__ void verlet_geometry(float r, float &inv4, float &n, float &force)
@@ -313,6 +315,12 @@ blackholekernel(cudaSurfaceObject_t raw_img, cudaTextureObject_t tex_obj, cudaTe
     float jittery;
     float physical_x;
     float physical_y;
+#ifdef USE_KERR
+    const float a = KERR_A, a2 = a*a;
+    const float horizon = 1.0f + sqrtf(1.0f-a2);
+    const float outer = 141.0f + (1.0f-a2)/560.0f;
+    const float inner = kerr_inner_radius();
+#else
     float3 cam_pos = make_float3(cam_pos_x, cam_pos_y, cam_pos_z);
     float r = length(cam_pos);
     float u = 1.0f / (2.0f * r);
@@ -328,6 +336,7 @@ blackholekernel(cudaSurfaceObject_t raw_img, cudaTextureObject_t tex_obj, cudaTe
     e2_right = (e2_right.x * fwd + e2_right.y * right + e2_right.z * up) / (upl * upl);
     float3 e3_up = boost(beta, make_float3(0.0f, 0.0f, 1.0f), gamma);
     e3_up = (e3_up.x * fwd + e3_up.y * right + e3_up.z * up) / (upl * upl);
+#endif
     for (int i = 0; i < jitternum; ++i) {
 
         float2 jit = hammersley(i, jitternum, (unsigned int)pixel_idx, (unsigned int)pixel_idy, 1);
@@ -355,6 +364,112 @@ blackholekernel(cudaSurfaceObject_t raw_img, cudaTextureObject_t tex_obj, cudaTe
         float depth_jitter = (float)depth_seed / 4294967296.0f;
 #endif
 
+#ifdef USE_KERR
+        // Boost the incoming photon from camera axes into the ZAMO frame.
+        float3 local = gamma*beta - boost(beta,tmp1,gamma);
+        float3 incoming = normalize(local.x*fwd + local.y*right + local.z*up);
+        float3 q, v;
+        float e, L, Q, r;
+        if (length(cam_pos) <= 0.5f*(horizon-1.0f)) continue;
+        float norm = kerr_launch(cam_pos,incoming,&q,&v,&e,&L,&Q);
+        float camera_energy = 1.0f/(gamma*(1.0f-beta*tmp1)*norm);
+        float k3 = 3.0f*(Q+(L-a*e)*(L-a*e));
+        float2 rates;
+        float3 acc = kerr_rhs(q,e,L,Q,k3,&r,&rates);
+        if (!(r > horizon)) continue;
+        float chi = 0.0f;
+        float4 accumulated_color = make_float4(0,0,0,0);
+        bool flag = true;
+        for (int s = 0; s < maxstep && flag; ++s) {
+            // The cached disk uses quasi-isotropic coordinates. Match RK2's
+            // affine sampling budget there, including its reduced midplane step.
+            float rho = 0.5f*(r-1.0f + sqrtf((r-1.0f)*(r-1.0f)-(1.0f-a2)));
+            float height = q.z*(rho/r);
+            float edge = sqrtf(1225.0f + DISK_HALF_EXTENT*DISK_HALF_EXTENT);
+            // Keep a vacuum gap between the horizon and a rapidly rotating inner disk.
+            float guard = inner-fminf(0.45f,0.2f*(inner-0.5f*(horizon-1.0f)));
+            bool near_disk = rho > guard && rho < fmaxf(37.0f,edge+0.5f) && fabsf(height) < DISK_HALF_EXTENT+0.5f;
+            float h;
+            if (near_disk) {
+                float u2 = 1.0f/(r*r);
+                // Extend the original affine budget below rho=4.5 without a zero at 0.54.
+                float dr = fmaxf(rho-0.54f,0.88f*fmaxf(rho,0.02f));
+                h = step*dr*(0.05f+0.0375f*height*height)/(1.0f+a2*q.z*q.z*u2*u2);
+            } else {
+                // Limit the vacuum step before crossing the texture envelope.
+                // Bound |v| over r_trial >= r/2, including highly bent rays.
+                float gap = fmaxf(fmaxf(inner-rho, rho-edge), fabsf(height)-DISK_HALF_EXTENT);
+                if (rho <= guard) gap = inner+1.0f+(1.0f-a2)*0.25f/fmaxf(inner,1.e-10f)-r;
+                float w = 2.0f/r, b = 1.0f+a2*w*w;
+                float inv_speed = rsqrtf(e*e*b*b+(2.0f/3.0f)*k3*w*w*w);
+                h = 5.0f*step*fminf(50.0f,r)*fminf(1.0f,r/5.5f);
+                h = fminf(h, fminf(0.8f*gap,0.5f*r)*inv_speed);
+#ifdef PHOTON_RING_OPT
+                if (r < 4.5f) {
+                    float dist = fabsf(q*v);
+                    h *= 0.05f+0.95f*dist/(dist+0.12f);
+                }
+#endif
+            }
+#ifndef NO_DEPTH_JITTER
+            if (s == 0) h *= 1.0f - 0.5f*depth_jitter;
+#endif
+            float3 start = q;
+            float chi0 = chi;
+            float t0 = delta_t;
+            float3 chord;
+            if (near_disk) {
+                // Velocity Verlet. One new field evaluation per volume segment.
+                chord = fma_3s3(acc,0.5f*h,v);
+                q = fma_3s3(chord,h,q);
+                float2 next;
+                acc = kerr_rhs(q,e,L,Q,k3,&r,&next);
+                if (!(r > horizon)) break;
+                v = fma_3s3(acc,0.5f*h,chord);
+                chi += 0.5f*h*(rates.x+next.x);
+                delta_t += 0.5f*h*(rates.y+next.y);
+                rates = next;
+            } else {
+                // Fourth-order Runge-Kutta-Nystrom. A trial may cross the
+                // horizon before the corrected endpoint does. Retry that step.
+                for (;;) {
+                    float rb, rc;
+                    float2 gb, gc;
+                    float3 qb = fma_3s3(fma_3s3(acc,0.25f*h,v),0.5f*h,q);
+                    float3 ab = kerr_rhs(qb,e,L,Q,k3,&rb,&gb);
+                    float3 qc = fma_3s3(fma_3s3(ab,0.5f*h,v),h,q);
+                    float3 ac = kerr_rhs(qc,e,L,Q,k3,&rc,&gc);
+                    float3 end = fma_3s3(fma_3s3(acc+2.0f*ab,h/6.0f,v),h,q);
+                    float2 next;
+                    float3 last = kerr_rhs(end,e,L,Q,k3,&r,&next);
+                    if (!(r > horizon)) break;
+                    if (rb <= horizon || rc <= horizon) {
+                        h *= 0.5f;
+                        continue;
+                    }
+                    q = end;
+                    v = fma_3s3(acc+4.0f*ab+ac,h/6.0f,v);
+                    chi += (h/6.0f)*(rates.x+4.0f*gb.x+gc.x);
+                    delta_t += (h/6.0f)*(rates.y+4.0f*gb.y+gc.y);
+                    acc = last;
+                    rates = next;
+                    break;
+                }
+                if (!(r > horizon) || r >= outer) break;
+                continue;
+            }
+#ifdef RAND_SAMP_DISK
+            float f = rand_float(pcg_hash(pixel_idx ^ pcg_hash(pixel_idy ^ pcg_hash(s ^ pcg_hash(i)))));
+#else
+            float f = 0.5f;
+#endif
+            float3 sample_q = fma_3s3(q-start,f,start);
+            float sample_r = length(sample_q);
+            float z_cos = sample_q.z/sample_r;
+            float scale = 0.5f*(sample_r-1.0f+sqrtf((sample_r-1.0f)*(sample_r-1.0f)-(1.0f-a2)))/sample_r;
+            float3 temp = sample_q*scale;
+            float t_use = t0 + f*(delta_t-t0);
+#else
         float r = length(cam_pos);
         float u = 1.0f / (2.0f * r);
         float upl = 1.0f + u;
@@ -529,14 +644,26 @@ blackholekernel(cudaSurfaceObject_t raw_img, cudaTextureObject_t tex_obj, cudaTe
             float3 temp = (cam_pos + prev_pos) * 0.5f;
             float t_use = (prev_dt + delta_t) * 0.5f;
 #endif
+#endif // USE_KERR
             float r_disk_sq = temp.x * temp.x + temp.y * temp.y;
+#ifdef USE_KERR
+            bool indisk = (r_disk_sq > inner*inner && r_disk_sq < 1225.0f && fabsf(temp.z) < DISK_HALF_EXTENT);
+#else
             bool indisk = (r_disk_sq > 24.4974f && r_disk_sq < 1225.0f && fabsf(temp.z) < DISK_HALF_EXTENT);
+#endif
 
             if (indisk) {
                 float r_disk = sqrtf(r_disk_sq); // 差动旋转
 
                 float td, pd;
+#ifdef USE_KERR
+                float fluid_beta;
+                float radial_uv = (r_disk-inner)/(35.0f-inner);
+                kerr_orbit(sample_r,z_cos,r_disk,&td,&pd,&fluid_beta);
+#else
+                float radial_uv = (r_disk-4.9495f)/30.0505f;
                 tdpd(r_disk, &td, &pd);
+#endif
 #ifdef DISK_LOOP
                 // All clocks use coordinate M units. Turnover AND rotation
                 // refer to this emission event, including its light delay.
@@ -554,26 +681,36 @@ blackholekernel(cudaSurfaceObject_t raw_img, cudaTextureObject_t tex_obj, cudaTe
 #endif
 
                 float azimuth = atan2f(temp.y, temp.x);
+#ifdef USE_KERR
+                azimuth += chi0 + f*(chi-chi0);
+#endif
                 float phi_final = azimuth + rot;
                 phi_final = fast_mod2pi(phi_final);
 
                 float4 parameters = tex3D<float4>(prebaked_disk,
                                                   phi_final * 0.15915494f,        // x → phi
                                                   (temp.z / DISK_HALF_EXTENT) / 2 + 0.5f,     // y → z
-                                                  (r_disk - 4.9495f) / 30.0505f); // z → r_disk
+                                                  radial_uv);
 
 #ifdef DISK_LOOP
                 float phi_b = fast_mod2pi(azimuth + pd * tb / td);
                 float4 parameters_b = tex3D<float4>(prebaked_disk_b, phi_b * 0.15915494f,
-                    (temp.z / DISK_HALF_EXTENT) / 2 + 0.5f, (r_disk - 4.9495f) / 30.0505f);
+                    (temp.z / DISK_HALF_EXTENT) / 2 + 0.5f, radial_uv);
                 // Same physical bulk velocity for both pattern populations.
                 parameters.x = wa * parameters.x + wb * parameters_b.x;
 #endif
 
+#ifdef USE_KERR
+                float energy = td*e + pd*L;
+                float g = fmaxf(camera_energy/energy,0.01f);
+                float g4 = g*g*g*g;
+                float fluid_step = h*(1.0f+a2*z_cos*z_cos/(sample_r*sample_r))*energy;
+#else
                 float g = fmaxf((fabsf((factor * gamma + p_init * e0) / (td - pd * lz)) - 1.0f) * 1.0f + 1.0f, 0.01f);
                 float g4 = g * g * g * g;
                 float step_len = length(cam_pos - prev_pos);
                 float fluid_step = bh_transfer::comoving_path_length(step_len, 0.5f / length(temp), td - pd * lz);
+#endif
 #if defined(DISK_COEFFICIENTS)
                 float step_opacity=fmaxf(parameters.x,0.0f)*fluid_step;
 #elif defined(OPACITY_CHANGE)
@@ -618,8 +755,13 @@ blackholekernel(cudaSurfaceObject_t raw_img, cudaTextureObject_t tex_obj, cudaTe
 
 #ifdef DISK_COEFFICIENTS
 #ifdef DISK_SCATTER
+#ifdef USE_KERR
+                kerr_scatter_add(&emission,scatter_tables,sample_q,chord,L,radial_uv,temp.z,azimuth,
+                                 fluid_beta,parameters.x,g4,scatter_albedo);
+#else
                 scatter_add(emission, scatter_tables, temp, cam_pos - prev_pos, r_disk, azimuth,
                             td, pd, parameters.x, g4, scatter_albedo);
+#endif
 #endif
                 float weight=bh_transfer::emission_weight(accumulated_color.w,parameters.x,fluid_step);
 #else
@@ -640,9 +782,11 @@ blackholekernel(cudaSurfaceObject_t raw_img, cudaTextureObject_t tex_obj, cudaTe
 #endif
             }
 
+#ifndef USE_KERR
             if (r < 0.55f || r > 140.0f) {
                 flag = false;
             }
+#endif
             // if (pixel_idx == 2000 && pixel_idy == 1500){
             //     printf("Debug,xyz: %f,%f,%f,step: %f,indisk:%d,steps:
             //     %d,buffer1:%f\n",cam_pos.x,cam_pos.y,cam_pos.z,current_step,indisk,s,accumulated_color.x);
@@ -650,9 +794,21 @@ blackholekernel(cudaSurfaceObject_t raw_img, cudaTextureObject_t tex_obj, cudaTe
         }
 
         float4 color;
+#ifdef USE_KERR
+        // Only escaped rays see the sky. Capture and step exhaustion keep foreground light.
+        if (r >= outer && isfinite(r) && e > 0.0f) {
+            float delta = r*r-2.0f*r+a2;
+            float3 tangent = v + rates.x*make_float3(-q.y,q.x,0.0f);
+            tangent = tangent + q*((rsqrtf(delta)-1.0f/r)*(q*v)/r);
+            float sn, cs;
+            sincosf(chi,&sn,&cs);
+            float3 final_dir = normalize(make_float3(cs*tangent.x-sn*tangent.y,
+                                                     sn*tangent.x+cs*tangent.y,tangent.z));
+#else
         if (r >= 0.55f && !isnan(r)) {
 
             float3 final_dir = normalize(p);
+#endif
 
             float phi = atan2f(final_dir.y, -final_dir.x);
             float theta = asinf(-final_dir.z);
@@ -664,7 +820,11 @@ blackholekernel(cudaSurfaceObject_t raw_img, cudaTextureObject_t tex_obj, cudaTe
 #ifndef NO_BKGD_DOPPLER
             // 静止无穷远星空的频移因子。
             // 你的 p_init 是反向追踪动量,所以这里和吸积盘 numerator 保持一致。
+#ifdef USE_KERR
+            float g_sky = camera_energy/e;
+#else
             float g_sky = factor * gamma + p_init * e0;
+#endif
             g_sky = fabsf(g_sky);
             // 避免极端数值。
             // 波长本身已经 clamp 到 [380,780],

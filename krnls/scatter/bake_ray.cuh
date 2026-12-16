@@ -3,7 +3,7 @@
 
 // Offline all-sky probes use disk.cu's isotropic coordinates and |p_t|=1.
 // The material is stationary during a solve, so only (x,p) need advancing.
-#ifndef USE_VERLET
+#if !defined(USE_VERLET) && !defined(USE_KERR)
 __device__ __forceinline__ void bake_rhs(float3 x, float3 p, float3 &dx, float3 &dp)
 {
     float r = length(x), u = 0.5f/r, a = 1.0f+u, h = r-0.5f;
@@ -69,10 +69,10 @@ __device__ __forceinline__ float4 bake_light(float4 material, float g, float g4,
 #endif
 }
 
-__device__ __forceinline__ float4 bake_sample(const bake_scene &scene, float3 pos, float rho, float azimuth,
+__device__ __forceinline__ float4 bake_sample(const bake_scene &scene, float3 pos, float w, float azimuth,
                                               float omega, float g, float g4, float &extinction)
 {
-    float v = pos.z/(2.0f*DISK_HALF_EXTENT)+0.5f, w = (rho-4.9495f)/30.0505f;
+    float v = pos.z/(2.0f*DISK_HALF_EXTENT)+0.5f;
 #ifdef DISK_LOOP
     float4 a = bake_read(scene.disk, azimuth, omega*scene.time_a, v, w);
     float4 b = bake_read(scene.disk_b, azimuth, omega*scene.time_b, v, w);
@@ -85,6 +85,119 @@ __device__ __forceinline__ float4 bake_sample(const bake_scene &scene, float3 po
 #endif
 }
 
+#ifdef USE_KERR
+// Frozen probes track the azimuthal twist, but no retarded time.
+__device__ float3 bake_integrate(float3 q, float3 v, float e, float L, float Q, float inner, float receiver_energy,
+                                const bake_scene &scene, const cudaTextureObject_t *previous,
+                                float albedo, float step, int maxstep, bool &exhausted)
+{
+    const float a = KERR_A, a2 = a*a;
+    const float horizon = 1.0f+sqrtf(1.0f-a2);
+    const float outer = 141.0f+(1.0f-a2)/560.0f;
+    float k3 = 3.0f*(Q+(L-a*e)*(L-a*e));
+    float2 rates;
+    float r, chi = 0.0f, tau = 0.0f;
+    float3 acc = kerr_rhs(q,e,L,Q,k3,&r,&rates);
+    float3 rgb = make_float3(0,0,0);
+    exhausted = false;
+    for (int s = 0; s < maxstep; ++s) {
+        // The cached disk uses quasi-isotropic coordinates. Match RK2's
+        // affine sampling budget there, including its reduced midplane step.
+        float rho = 0.5f*(r-1.0f + sqrtf((r-1.0f)*(r-1.0f)-(1.0f-a2)));
+        float height = q.z*(rho/r);
+        float edge = sqrtf(1225.0f + DISK_HALF_EXTENT*DISK_HALF_EXTENT);
+        // Keep a vacuum gap between the horizon and a rapidly rotating inner disk.
+        float guard = inner-fminf(0.45f,0.2f*(inner-0.5f*(horizon-1.0f)));
+        bool near_disk = rho > guard && rho < fmaxf(37.0f,edge+0.5f) && fabsf(height) < DISK_HALF_EXTENT+0.5f;
+        float h;
+        if (near_disk) {
+            float u2 = 1.0f/(r*r);
+            // Extend the original affine budget below rho=4.5 without a zero at 0.54.
+            float dr = fmaxf(rho-0.54f,0.88f*fmaxf(rho,0.02f));
+            h = step*dr*(0.05f+0.0375f*height*height)/(1.0f+a2*q.z*q.z*u2*u2);
+        } else {
+            // Limit the vacuum step before crossing the texture envelope.
+            // Bound |v| over r_trial >= r/2, including highly bent rays.
+            float gap = fmaxf(fmaxf(inner-rho, rho-edge), fabsf(height)-DISK_HALF_EXTENT);
+            if (rho <= guard) gap = inner+1.0f+(1.0f-a2)*0.25f/fmaxf(inner,1.e-10f)-r;
+            float w = 2.0f/r, b = 1.0f+a2*w*w;
+            float inv_speed = rsqrtf(e*e*b*b+(2.0f/3.0f)*k3*w*w*w);
+            h = 5.0f*step*fminf(50.0f,r)*fminf(1.0f,r/5.5f);
+            h = fminf(h, fminf(0.8f*gap,0.5f*r)*inv_speed);
+#ifdef PHOTON_RING_OPT
+            if (r < 4.5f) {
+                float dist = fabsf(q*v);
+                h *= 0.05f+0.95f*dist/(dist+0.12f);
+            }
+#endif
+        }
+        float3 start = q;
+        float chi0 = chi;
+        float3 chord;
+        if (near_disk) {
+            // Velocity Verlet. One new field evaluation per volume segment.
+            chord = fma_3s3(acc,0.5f*h,v);
+            q = fma_3s3(chord,h,q);
+            float2 next;
+            acc = kerr_rhs(q,e,L,Q,k3,&r,&next);
+            if (!(r > horizon)) return rgb;
+            v = fma_3s3(acc,0.5f*h,chord);
+            chi += 0.5f*h*(rates.x+next.x);
+            rates = next;
+        } else {
+            // Fourth-order Runge-Kutta-Nystrom. A trial may cross the
+            // horizon before the corrected endpoint does. Retry that step.
+            for (;;) {
+                float rb, rc;
+                float2 gb, gc;
+                float3 qb = fma_3s3(fma_3s3(acc,0.25f*h,v),0.5f*h,q);
+                float3 ab = kerr_rhs(qb,e,L,Q,k3,&rb,&gb);
+                float3 qc = fma_3s3(fma_3s3(ab,0.5f*h,v),h,q);
+                float3 ac = kerr_rhs(qc,e,L,Q,k3,&rc,&gc);
+                float3 end = fma_3s3(fma_3s3(acc+2.0f*ab,h/6.0f,v),h,q);
+                float2 next;
+                float3 last = kerr_rhs(end,e,L,Q,k3,&r,&next);
+                if (!(r > horizon)) break;
+                if (rb <= horizon || rc <= horizon) {
+                    h *= 0.5f;
+                    continue;
+                }
+                q = end;
+                v = fma_3s3(acc+4.0f*ab+ac,h/6.0f,v);
+                chi += (h/6.0f)*(rates.x+4.0f*gb.x+gc.x);
+                acc = last;
+                rates = next;
+                break;
+            }
+            if (!isfinite(r)) return make_float3(r,r,r);
+            if (r <= horizon || r >= outer) return rgb;
+            continue;
+        }
+        float3 sample_q = (q+start)*0.5f;
+        float sample_r = length(sample_q);
+        float ct = sample_q.z/sample_r;
+        float scale = 0.5f*(sample_r-1.0f+sqrtf((sample_r-1.0f)*(sample_r-1.0f)-(1.0f-a2)))/sample_r;
+        float3 mid = sample_q*scale;
+        float rho2 = mid.x*mid.x+mid.y*mid.y;
+        if (rho2 > inner*inner && rho2 < 1225.0f && fabsf(mid.z) < DISK_HALF_EXTENT) {
+            float cyl = sqrtf(rho2), azimuth = atan2f(mid.y,mid.x)+0.5f*(chi0+chi);
+            float td, pd, beta, extinction;
+            kerr_orbit(sample_r,ct,cyl,&td,&pd,&beta);
+            float energy = td*e+pd*L;
+            float g = fmaxf(receiver_energy/energy,0.01f);
+            float g4 = g*g*g*g;
+            float radial_uv = (cyl-inner)/(35.0f-inner);
+            float4 emission = bake_sample(scene,mid,radial_uv,azimuth,pd/td,g,g4,extinction);
+            kerr_scatter_add(&emission,previous,sample_q,chord,L,radial_uv,mid.z,azimuth,beta,extinction,g4,albedo);
+            float dl = h*(1.0f+a2*ct*ct/(sample_r*sample_r))*energy;
+            float weight = bh_transfer::emission_weight(tau,extinction,dl);
+            rgb = fma_3s3(make_float3(emission.x,emission.y,emission.z),weight,rgb);
+        }
+    }
+    exhausted = true;
+    return rgb;
+}
+#else
 __device__ float3 bake_integrate(float3 pos, float3 p, float receiver_energy, const bake_scene &scene,
                                  const cudaTextureObject_t *previous, float albedo,
                                  float step, int maxstep, bool &exhausted)
@@ -140,7 +253,7 @@ __device__ float3 bake_integrate(float3 pos, float3 p, float receiver_energy, co
             float energy = td - pd*lz;
             float g = fmaxf(fabsf(receiver_energy/energy), 0.01f), g4 = g*g*g*g;
             float extinction;
-            float4 emission = bake_sample(scene, mid, rho, azimuth, pd/td, g, g4, extinction);
+            float4 emission = bake_sample(scene, mid, (rho-4.9495f)/30.0505f, azimuth, pd/td, g, g4, extinction);
             scatter_add(emission, previous, mid, pos-start, rho, azimuth, td, pd, extinction, g4, albedo);
             float dl = bh_transfer::comoving_path_length(length(pos-start), 0.5f/length(mid), energy);
             float weight = bh_transfer::emission_weight(tau, extinction, dl);
@@ -152,3 +265,4 @@ __device__ float3 bake_integrate(float3 pos, float3 p, float receiver_energy, co
     exhausted = true;
     return rgb;
 }
+#endif

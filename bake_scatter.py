@@ -183,7 +183,10 @@ def bake(args, cp):
     revision = solver_revision()
     options = [f"-DSCATTER_SOURCE_ID=0x{revision[:8]}u", "-DDISK_SCATTER", "-DDISK_COEFFICIENTS", "-DNO_DEPTH_JITTER",
                f"-DDISK_HALF_EXTENT={scene['vertical_half_extent']}f", f"-I{ROOT / 'krnls'}", "-use_fast_math"]
-    if getattr(cfg, "USE_RK4", False):
+    if getattr(cfg, "USE_KERR", False):
+        options.extend(("-DUSE_KERR", f"-DKERR_A=({scene['kerr_a']}f)"))
+        integrator = "kerr"
+    elif getattr(cfg, "USE_RK4", False):
         options.append("-DUSE_RK4")
         integrator = "rk4"
     elif getattr(cfg, "USE_VERLET", True):
