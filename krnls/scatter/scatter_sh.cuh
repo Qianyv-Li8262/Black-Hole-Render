@@ -4,7 +4,6 @@
 #error DISK_SCATTER requires a coefficient material
 #endif
 #define SH_COUNT 6
-#define SH_GROUPS ((SH_COUNT + 3) / 4)
 
 __device__ __forceinline__ void scatter_basis(float3 v, float *y)
 {
@@ -39,41 +38,28 @@ __device__ __forceinline__ float3 scatter_fluid_direction(float3 pos, float3 rev
     return scatter_boost_dir(local, scatter_beta(pos, rho, td, pd));
 }
 
-__device__ __forceinline__ float scatter_dot4(float4 a, const float *b)
-{
-    return a.x*b[0] + a.y*b[1] + a.z*b[2] + a.w*b[3];
-}
-
-__device__ __forceinline__ float3 scatter_lookup(const cudaTextureObject_t *tables, float3 uvw,
+// Each SH plane holds four signed moments, not four separate intensities.
+__device__ __forceinline__ float4 scatter_lookup(const cudaTextureObject_t *tables, float3 uvw,
                                                  float3 direction)
 {
-    float y[4 * SH_GROUPS] = {};
+    float y[SH_COUNT];
     scatter_basis(direction, y);
     // The normalized unpolarized Thomson kernel is (1 + P2(mu)/2) / (4*pi).
     // Its convolution eigenvalues are 1 for l=0 and 0.1 for l=2.
     #pragma unroll
     for (int k = 1; k < SH_COUNT; ++k) y[k] *= 0.1f;
-    float3 out = make_float3(0, 0, 0);
-    for (int k = 0; k < SH_GROUPS; ++k) {
-        const float *b = &y[k*4];
-        out.x += scatter_dot4(tex3D<float4>(tables[3*k],   uvw.x, uvw.y, uvw.z), b);
-        out.y += scatter_dot4(tex3D<float4>(tables[3*k+1], uvw.x, uvw.y, uvw.z), b);
-        out.z += scatter_dot4(tex3D<float4>(tables[3*k+2], uvw.x, uvw.y, uvw.z), b);
-    }
-    return make_float3(fmaxf(out.x, 0.0f), fmaxf(out.y, 0.0f), fmaxf(out.z, 0.0f));
+    float4 out = make_float4(0, 0, 0, 0);
+    #pragma unroll
+    for (int k = 0; k < SH_COUNT; ++k)
+        out = out + tex3D<float4>(tables[k], uvw.x, uvw.y, uvw.z)*y[k];
+    return out;
 }
 
-__device__ __forceinline__ void scatter_add(float4 &emission, const cudaTextureObject_t *tables, float3 pos,
-                                            float3 reverse_step, float rho, float azimuth, float td, float pd,
-                                            float extinction, float g4, float albedo)
+__device__ __forceinline__ float4 scatter_light(const cudaTextureObject_t *tables, float3 pos,
+                                              float3 reverse_step, float rho, float azimuth, float td, float pd)
 {
-    if (!tables || extinction <= 0.0f || albedo == 0.0f) return;
     float3 d = scatter_fluid_direction(pos, normalize(reverse_step), rho, td, pd);
     float3 uvw = make_float3(azimuth * 0.159154943f, pos.z / (2.0f * DISK_HALF_EXTENT) + 0.5f,
                              (rho - 4.9495f) / 30.0505f);
-    float3 light = scatter_lookup(tables, uvw, d);
-    float strength = extinction * albedo * g4;
-    emission.x = fmaf(light.x, strength, emission.x);
-    emission.y = fmaf(light.y, strength, emission.y);
-    emission.z = fmaf(light.z, strength, emission.z);
+    return scatter_lookup(tables, uvw, d);
 }

@@ -442,8 +442,9 @@ from a specific checkpoint or a checkpoint in another directory, pass
 `--resume PATH/epoch.json` instead.
 
 The default grid is 512 radial × 32 vertical × 512 azimuthal cells with 256
-directions per cell. Each cell stores the six real SH coefficients used by
-Thomson scattering, one monopole and five quadrupole coefficients per channel.
+directions per cell. Each cell stores six real SH coefficients for Thomson
+scattering, one monopole and five quadrupoles. Each coefficient is a signed
+FP16 vector of four log-temperature moments.
 Each GPU thread traces all directions for one cell. Adjacent threads follow the
 same local direction from neighboring azimuths. At 256 directions the default
 launch covers 16,384 cells. Use `--chunk` to adjust the number of cells per launch.
@@ -471,9 +472,25 @@ keeps one table at render time. Use matching disk texture(s), color LUT and
 loop settings. The table describes a frozen world-space snapshot at `--time`
 (default `start_t`), including the A/B material mixture at that instant when
 enabled. Direct disk animation still uses the renderer's retarded times.
-A moving camera samples the frozen lighting from its new direction. Scattering
-transports linear RGB with grey bolometric frequency gain; scattered light uses
-the emitting fluid frame and keeps its RGB chromaticity between events.
+A moving camera samples the frozen lighting from its new direction.
+
+The default thermal material uses `x = log2(T / 8192 K) / 4`. Each direction
+carries `M[k] = sum(I * x^k)` for k = 0 through 3 with bolometric weights I.
+On every leg, including the last one to the camera, the receiving frame sees
+`T' = g T` and `I' = g^4 I`. The solver translates the moments by
+`d = log2(g) / 4` using the binomial expansion of `(x + d)^k`. Elastic Thomson
+scattering mixes directions at fixed frequency in the fluid frame. The
+camera reconstructs one or two weighted temperatures by Gaussian quadrature
+and samples the same color LUT as direct emission. This approximates a broad
+temperature mixture. Intermediate probes never clamp it to the visible LUT.
+With the optional artistic `ACCRE_DISK_DOPPLER_FOLLOW_BKGD` switch, both
+direct and scattered light use the three-line RGB shift on each leg instead.
+
+For the frozen incident field, epoch zero is empty and each epoch computes
+`I[n+1] = D + K I[n]` from direct light D and a single scattering and
+transport operator K. Epoch one contains direct light alone. The camera
+adds its own direct light and one scatter from the selected table, so epoch
+n supplies up to n scattering events in the rendered image.
 
 Each probe traces disk emission plus the previous complete epoch using midpoint
 volume samples. The bake has its own CUDA integrator and follows the switches in
@@ -482,7 +499,8 @@ For Schwarzschild, Verlet is the default and uses the RK2 disk step schedule.
 Set both `USE_VERLET` and `USE_RK4` to `False` for RK2. `USE_RK4=True` takes
 precedence and keeps the original fivefold step. The frozen snapshot needs no
 light-delay integration. Changing integrators requires a new bake directory
-for the new solver. Existing Thomson tables remain usable for rendering.
+for the new solver. The v2 moment layout replaces v1 RGB tables.
+Rebake in a new directory before rendering or resuming with this version.
 
 The incident directions are future
 photon directions in the comoving radial/azimuthal/vertical basis. The fixed

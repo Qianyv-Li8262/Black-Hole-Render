@@ -13,7 +13,7 @@ extern "C" __global__ void projection_kernel(const float4 *directions, float *pr
     for (int k = 0; k < SH_COUNT; ++k) projection[k*count+d] = y[k] * q.w;
 }
 
-extern "C" __global__ void bake_rays(float *rgb, const float4 *directions, const float2 *azimuths,
+extern "C" __global__ void bake_rays(float4 *rays, const float4 *directions, const float2 *azimuths,
                                     int start, int cells, int count, int nr, int nz, int nphi,
                                     cudaTextureObject_t disk, cudaTextureObject_t color, float time,
                                     float step, int maxstep,
@@ -84,18 +84,15 @@ extern "C" __global__ void bake_rays(float *rgb, const float4 *directions, const
         float e, L, Q;
         kerr_launch(pos,incoming,&x,&v,&e,&L,&Q);
         bool exhausted;
-        float3 result = bake_integrate(x,v,e,L,Q,inner,td*e+pd*L,scene,previous,albedo,step,maxstep,exhausted);
+        float4 result = bake_integrate(x,v,e,L,Q,inner,td*e+pd*L,scene,previous,albedo,step,maxstep,exhausted);
 #else
         float3 p = make_float3(cs.x*dir.x - cs.y*dir.y, cs.y*dir.x + cs.x*dir.y, dir.z) * -n;
         float energy = td - pd * (pos.x*p.y - pos.y*p.x);
         bool exhausted;
-        float3 result = bake_integrate(pos, p, energy, scene, previous, albedo, step, maxstep, exhausted);
+        float4 result = bake_integrate(pos, p, energy, scene, previous, albedo, step, maxstep, exhausted);
 #endif
         exhausted_count += exhausted;
-        size_t offset = ((size_t)idx * count + d) * 3;
-        rgb[offset] = result.x;
-        rgb[offset+1] = result.y;
-        rgb[offset+2] = result.z;
+        rays[(size_t)idx*count+d] = result;
     }
     if (exhausted_count) atomicAdd(truncated, (unsigned long long)exhausted_count);
 }

@@ -89,11 +89,9 @@ static __device__ __forceinline__ void kerr_orbit(float r, float ct, float cyl, 
 #ifdef DISK_SCATTER
 // Project the future photon onto the local cylindrical basis. The conserved L
 // already includes the azimuthal shift. chi rotates the lookup position only.
-static __device__ __forceinline__ void kerr_scatter_add(float4 *emission, const cudaTextureObject_t *tables,
-    float3 q, float3 v, float L, float radial_uv, float height, float azimuth, float beta,
-    float extinction, float g4, float albedo)
+static __device__ __forceinline__ float4 kerr_scatter_light(const cudaTextureObject_t *tables,
+    float3 q, float3 v, float L, float radial_uv, float height, float azimuth, float beta)
 {
-    if (!tables || extinction <= 0.0f || albedo == 0.0f) return;
     const float a = KERR_A, a2 = a*a;
     float r = length(q), xy = sqrtf(q.x*q.x+q.y*q.y);
     float st = xy/r, ct = q.z/r;
@@ -105,10 +103,6 @@ static __device__ __forceinline__ void kerr_scatter_add(float4 *emission, const 
     float pp = L/(st*sqrtf(G));
     float3 local = normalize(make_float3(st*pr+ct*pt, pp, ct*pr-st*pt));
     float3 uvw = make_float3(azimuth*0.159154943f, height/(2.0f*DISK_HALF_EXTENT)+0.5f, radial_uv);
-    float3 light = scatter_lookup(tables, uvw, scatter_boost_dir(local, beta));
-    float strength = extinction*albedo*g4;
-    emission->x = fmaf(light.x, strength, emission->x);
-    emission->y = fmaf(light.y, strength, emission->y);
-    emission->z = fmaf(light.z, strength, emission->z);
+    return scatter_lookup(tables, uvw, scatter_boost_dir(local, beta));
 }
 #endif

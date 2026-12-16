@@ -45,7 +45,8 @@ class ScatterTests(unittest.TestCase):
     def test_legacy_and_mismatched_phase_tables_require_a_new_bake(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "epoch.json"
-            for format_name, phase in (('disk-scatter-incoming-sh-v1', 'hg'),
+            for format_name, phase in (('disk-scatter-thomson-sh-v1', PHASE),
+                                       ('disk-scatter-incoming-sh-v1', 'hg'),
                                        ('disk-scatter-water-droplet-sh-v1', 'water-droplet'), (FORMAT, 'hg')):
                 with self.subTest(format=format_name, phase=phase):
                     path.write_text(json.dumps(dict(format=format_name, phase=phase, order=2, epoch=1)))

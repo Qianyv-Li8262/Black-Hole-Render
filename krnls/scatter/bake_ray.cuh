@@ -63,9 +63,11 @@ __device__ __forceinline__ float4 bake_light(float4 material, float g, float g4,
 #ifdef ACCRE_DISK_DOPPLER_FOLLOW_BKGD
     float4 rgb = tex2D<float4>(color, (material.y-510.0f)/20000.0f, 0.5f);
     float3 shifted = rgb_three_line_frequency_shift(make_float3(rgb.x, rgb.y, rgb.z), g) * (material.z*g);
-    return make_float4(shifted.x, shifted.y, shifted.z, 1.0f);
+    return make_float4(shifted.x, shifted.y, shifted.z, 0.0f);
 #else
-    return disk_emission_dep(fmaxf(material.y*g, 1000.0f), material.z*g4, color);
+    float x = 0.25f*(log2f(fmaxf(material.y*g,1.e-12f))-13.f);
+    float j = material.z*g4;
+    return make_float4(j,j*x,j*x*x,j*x*x*x);
 #endif
 }
 
@@ -87,7 +89,7 @@ __device__ __forceinline__ float4 bake_sample(const bake_scene &scene, float3 po
 
 #ifdef USE_KERR
 // Frozen probes track the azimuthal twist, but no retarded time.
-__device__ float3 bake_integrate(float3 q, float3 v, float e, float L, float Q, float inner, float receiver_energy,
+__device__ float4 bake_integrate(float3 q, float3 v, float e, float L, float Q, float inner, float receiver_energy,
                                 const bake_scene &scene, const cudaTextureObject_t *previous,
                                 float albedo, float step, int maxstep, bool &exhausted)
 {
@@ -98,7 +100,7 @@ __device__ float3 bake_integrate(float3 q, float3 v, float e, float L, float Q, 
     float2 rates;
     float r, chi = 0.0f, tau = 0.0f;
     float3 acc = kerr_rhs(q,e,L,Q,k3,&r,&rates);
-    float3 rgb = make_float3(0,0,0);
+    float4 sum = make_float4(0,0,0,0);
     exhausted = false;
     for (int s = 0; s < maxstep; ++s) {
         // The cached disk uses quasi-isotropic coordinates. Match RK2's
@@ -140,7 +142,7 @@ __device__ float3 bake_integrate(float3 q, float3 v, float e, float L, float Q, 
             q = fma_3s3(chord,h,q);
             float2 next;
             acc = kerr_rhs(q,e,L,Q,k3,&r,&next);
-            if (!(r > horizon)) return rgb;
+            if (!(r > horizon)) return sum;
             v = fma_3s3(acc,0.5f*h,chord);
             chi += 0.5f*h*(rates.x+next.x);
             rates = next;
@@ -169,8 +171,8 @@ __device__ float3 bake_integrate(float3 q, float3 v, float e, float L, float Q, 
                 rates = next;
                 break;
             }
-            if (!isfinite(r)) return make_float3(r,r,r);
-            if (r <= horizon || r >= outer) return rgb;
+            if (!isfinite(r)) return make_float4(r,r,r,r);
+            if (r <= horizon || r >= outer) return sum;
             continue;
         }
         float3 sample_q = (q+start)*0.5f;
@@ -188,22 +190,25 @@ __device__ float3 bake_integrate(float3 q, float3 v, float e, float L, float Q, 
             float g4 = g*g*g*g;
             float radial_uv = (cyl-inner)/(35.0f-inner);
             float4 emission = bake_sample(scene,mid,radial_uv,azimuth,pd/td,g,g4,extinction);
-            kerr_scatter_add(&emission,previous,sample_q,chord,L,radial_uv,mid.z,azimuth,beta,extinction,g4,albedo);
+            if (previous && extinction > 0.f && albedo > 0.f) {
+                float4 light = kerr_scatter_light(previous,sample_q,chord,L,radial_uv,mid.z,azimuth,beta);
+                emission = emission + scatter_shift(light,g,g4)*(extinction*albedo);
+            }
             float dl = h*(1.0f+a2*ct*ct/(sample_r*sample_r))*energy;
             float weight = bh_transfer::emission_weight(tau,extinction,dl);
-            rgb = fma_3s3(make_float3(emission.x,emission.y,emission.z),weight,rgb);
+            sum = sum + emission*weight;
         }
     }
     exhausted = true;
-    return rgb;
+    return sum;
 }
 #else
-__device__ float3 bake_integrate(float3 pos, float3 p, float receiver_energy, const bake_scene &scene,
+__device__ float4 bake_integrate(float3 pos, float3 p, float receiver_energy, const bake_scene &scene,
                                  const cudaTextureObject_t *previous, float albedo,
                                  float step, int maxstep, bool &exhausted)
 {
     float lz = pos.x*p.y - pos.y*p.x;
-    float3 rgb = make_float3(0, 0, 0);
+    float4 sum = make_float4(0,0,0,0);
     float tau = 0.0f;
     exhausted = false;
 #ifdef USE_VERLET
@@ -230,7 +235,7 @@ __device__ float3 bake_integrate(float3 pos, float3 p, float receiver_energy, co
         float3 p_half = fma_3s3(pos, 0.5f*h*force, p);
         pos = fma_3s3(p_half, h, pos);
         r = length(pos);
-        if (r < 0.55f) return rgb;
+        if (r < 0.55f) return sum;
 
         u = 0.5f/r;
         a = 1.0f+u;
@@ -254,15 +259,18 @@ __device__ float3 bake_integrate(float3 pos, float3 p, float receiver_energy, co
             float g = fmaxf(fabsf(receiver_energy/energy), 0.01f), g4 = g*g*g*g;
             float extinction;
             float4 emission = bake_sample(scene, mid, (rho-4.9495f)/30.0505f, azimuth, pd/td, g, g4, extinction);
-            scatter_add(emission, previous, mid, pos-start, rho, azimuth, td, pd, extinction, g4, albedo);
+            if (previous && extinction > 0.f && albedo > 0.f) {
+                float4 light = scatter_light(previous,mid,pos-start,rho,azimuth,td,pd);
+                emission = emission + scatter_shift(light,g,g4)*(extinction*albedo);
+            }
             float dl = bh_transfer::comoving_path_length(length(pos-start), 0.5f/length(mid), energy);
             float weight = bh_transfer::emission_weight(tau, extinction, dl);
-            rgb = fma_3s3(make_float3(emission.x, emission.y, emission.z), weight, rgb);
+            sum = sum + emission*weight;
         }
-        if (!isfinite(r)) return make_float3(r, r, r);
-        if (r < 0.55f || r > 140.0f) return rgb;
+        if (!isfinite(r)) return make_float4(r,r,r,r);
+        if (r < 0.55f || r > 140.0f) return sum;
     }
     exhausted = true;
-    return rgb;
+    return sum;
 }
 #endif

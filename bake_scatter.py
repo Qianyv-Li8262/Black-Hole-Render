@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Bake cumulative RGB incident radiance in a frozen disk snapshot (python bake_scatter.py)."""
+"""Bake cumulative incident radiance moments in a frozen disk snapshot."""
 import argparse
 from contextlib import ExitStack, closing
 import errno
@@ -260,9 +260,9 @@ def bake(args, cp):
     size = nr*nz*nphi
     table_bytes = math.prod(shape) * np.dtype(np.float16).itemsize
     capacity = min(size, args.chunk)
-    ray_buffer = cp.empty((capacity, len(q), 3), cp.float32)
+    ray_buffer = cp.empty((capacity, len(q), 4), cp.float32)
     # Both products of a batch travel to the CPU in one contiguous copy.
-    readback = cp.empty(capacity * (3*count + 1), cp.float32)
+    readback = cp.empty(capacity * (4*count + 1), cp.float32)
     grid_args = tuple(np.int32(n) for n in args.grid)
     for epoch in range(first, args.epochs + 1):
         started = time.perf_counter()
@@ -287,9 +287,9 @@ def bake(args, cp):
                 for start in range(0, size, args.chunk):
                     cells = min(args.chunk, size-start)
                     rays = ray_buffer[:cells]
-                    ncoeff = cells * count * 3
+                    ncoeff = cells * count * 4
                     batch = readback[:ncoeff + cells]
-                    sh = batch[:ncoeff].reshape(cells, count, 3)
+                    sh = batch[:ncoeff].reshape(cells, count, 4)
                     weights = batch[ncoeff:]
                     trace(((cells+127)//128,), (128,),
                           (rays, dirs, azimuths, np.int32(start), np.int32(cells), np.int32(len(q)),
@@ -298,21 +298,21 @@ def bake(args, cp):
                            np.float32(args.albedo), weights, truncated))
                     cp.matmul(P, rays, out=sh)
                     host = batch.get()
-                    coeff = host[:ncoeff].reshape(cells, count, 3)
+                    coeff = host[:ncoeff].reshape(cells, count, 4)
                     if not np.isfinite(coeff).all() or np.max(np.abs(coeff)) > 65504:
                         raise FloatingPointError(f"Unrepresentable SH coefficient at cell batch {start}")
                     # Compute RMS on the quantized table actually consumed by the next epoch.
-                    planes[:, start:start+cells] = pack_sh(coeff, shape[0])
+                    packed = pack_sh(coeff)
+                    planes[:, start:start+cells] = packed
                     vol = host[ncoeff:].astype(np.float64)
                     if not np.isfinite(vol).all():
                         raise FloatingPointError("Invalid scattering optical weight")
                     weighted = vol[:, None, None] * phase_squared[None, :, None]
-                    current = coeff.astype(np.float16).astype(np.float32)
+                    current = packed.transpose(1, 0, 2).astype(np.float32)
                     total2 += np.sum(weighted * current**2)
                     if prev is not None:
-                        prior = prev[:, start:start+cells].reshape(-1, 3, cells, 4)
-                        prior = prior.transpose(2, 0, 3, 1).reshape(cells, -1, 3)
-                        delta2 += np.sum(weighted * (current - prior[:, :count])**2)
+                        prior = prev[:, start:start+cells].transpose(1, 0, 2)
+                        delta2 += np.sum(weighted * (current - prior)**2)
                 out.flush()
             if prev is None:
                 delta2 = total2

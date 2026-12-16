@@ -10,7 +10,7 @@ import numpy as np
 from helpers.disk_cache import disk_half_extent
 
 ROOT = Path(__file__).resolve().parent
-FORMAT = "disk-scatter-thomson-sh-v1"
+FORMAT = "disk-scatter-thomson-sh-v2"
 PHASE = "thomson"
 # Matches scatter_basis and scatter_lookup in krnls/scatter/scatter_sh.cuh.
 THOMSON_MOMENTS = (1.0, 0.1, 0.1, 0.1, 0.1, 0.1)
@@ -63,19 +63,12 @@ def scene_settings(cfg, *, include_disk_hashes=True):
 def table_shape(grid):
     if len(grid) != 3 or any(type(n) is not int or n < 2 for n in grid) or math.prod(grid) >= 2**31:
         raise ValueError("Invalid (radius, height, azimuth) scatter grid")
-    groups = (len(THOMSON_MOMENTS) + 3) // 4
-    return (groups * 3, *grid, 4)
+    return (len(THOMSON_MOMENTS), *grid, 4)
 
 
-def pack_sh(coeff, planes):
-    """Pack (cells, SH, RGB) coefficients into FP16 texture planes (planes, cells, 4).
-
-    Plane 3*k+c holds SH coefficients 4k..4k+3 of RGB channel c; unused slots are zero.
-    """
-    cells, count, _ = coeff.shape
-    packed = np.zeros((cells, planes // 3 * 4, 3), np.float16)
-    packed[:, :count] = coeff
-    return packed.reshape(cells, -1, 4, 3).transpose(1, 3, 0, 2).reshape(-1, cells, 4)
+def pack_sh(coeff):
+    """One FP16 float4 plane per harmonic, with four log-temperature moments."""
+    return np.ascontiguousarray(coeff.transpose(1, 0, 2), dtype=np.float16)
 
 
 def read_epoch(path):

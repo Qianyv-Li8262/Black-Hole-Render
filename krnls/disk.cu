@@ -248,6 +248,48 @@ __device__ __forceinline__ float3 rgb_three_line_frequency_shift(float3 rgb, flo
 
 #ifdef DISK_SCATTER
 #include "scatter/scatter_sh.cuh"
+
+// One leg, from the scattering fluid to either the next probe or the camera.
+// x=log2(T/8192 K)/4. Each M_k=sum(I*x^k) translates by x -> x+log2(g)/4.
+// Do not clamp temperatures or collapse the mixture to RGB between bounces.
+static __device__ __forceinline__ float4 scatter_shift(float4 m, float g, float g4)
+{
+#ifdef ACCRE_DISK_DOPPLER_FOLLOW_BKGD
+    float3 rgb = make_float3(fmaxf(m.x,0.f), fmaxf(m.y,0.f), fmaxf(m.z,0.f));
+    float3 c = rgb_three_line_frequency_shift(rgb,g)*g;
+    return make_float4(c.x,c.y,c.z,0);
+#else
+    if (m.x <= 0.f) return make_float4(0,0,0,0);
+    float d = 0.25f*log2f(g);
+    return make_float4(m.x, m.y+d*m.x,
+        m.z+d*(2.f*m.y+d*m.x),
+        m.w+d*(3.f*m.z+d*(3.f*m.y+d*m.x)))*g4;
+#endif
+}
+
+// Two-point Gaussian quadrature in log temperature, exact for a mixture of
+// two temperatures. A single line (or roundoff at zero variance) needs one tap.
+static __device__ __forceinline__ float4 scatter_color(float4 m, cudaTextureObject_t lut)
+{
+#ifdef ACCRE_DISK_DOPPLER_FOLLOW_BKGD
+    return m;
+#else
+    if (m.x <= 0.f) return make_float4(0,0,0,0);
+    float inv = 1.f/m.x, mean = m.y*inv;
+    float var = m.z*inv - mean*mean;
+    if (var <= 1.e-6f)
+        return disk_emission_dep(fmaxf(1000.f,exp2f(13.f+4.f*mean)), m.x, lut);
+    float third = m.w*inv - mean*(mean*mean + 3.f*var);
+    float h = 0.5f*third/var;
+    float d = sqrtf(h*h+var);
+    float w = __saturatef(0.5f+0.5f*h/d);
+    // Quantized near-monochromatic moments can give an outlying node with
+    // negligible weight. Above 20510 K the disk texture already clamps.
+    float lo = fmaxf(1000.f,exp2f(fminf(15.f,13.f+4.f*(mean+h-d))));
+    float hi = fmaxf(1000.f,exp2f(fminf(15.f,13.f+4.f*(mean+h+d))));
+    return disk_emission_dep(lo,m.x*w,lut) + disk_emission_dep(hi,m.x*(1.f-w),lut);
+#endif
+}
 #endif
 
 #ifdef USE_KERR
@@ -755,13 +797,15 @@ blackholekernel(cudaSurfaceObject_t raw_img, cudaTextureObject_t tex_obj, cudaTe
 
 #ifdef DISK_COEFFICIENTS
 #ifdef DISK_SCATTER
+                if (scatter_tables && parameters.x > 0.f && scatter_albedo > 0.f) {
 #ifdef USE_KERR
-                kerr_scatter_add(&emission,scatter_tables,sample_q,chord,L,radial_uv,temp.z,azimuth,
-                                 fluid_beta,parameters.x,g4,scatter_albedo);
+                    float4 light = kerr_scatter_light(scatter_tables,sample_q,chord,L,radial_uv,temp.z,azimuth,fluid_beta);
 #else
-                scatter_add(emission, scatter_tables, temp, cam_pos - prev_pos, r_disk, azimuth,
-                            td, pd, parameters.x, g4, scatter_albedo);
+                    float4 light = scatter_light(scatter_tables,temp,cam_pos-prev_pos,r_disk,azimuth,td,pd);
 #endif
+                    float4 scattered = scatter_color(scatter_shift(light,g,g4),lut_color);
+                    emission = emission + scattered*(parameters.x*scatter_albedo);
+                }
 #endif
                 float weight=bh_transfer::emission_weight(accumulated_color.w,parameters.x,fluid_step);
 #else
