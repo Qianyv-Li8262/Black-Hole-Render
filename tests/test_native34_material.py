@@ -10,6 +10,7 @@ import unittest
 
 import numpy as np
 from helpers.disk_cache import load_disk_cache, disk_half_extent, validate_disk_loop_pair
+from tools.generate_lut_physics import generate_lut, kerr_inner_radius
 from tools.prebake_native34 import temperature_flare_radii
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,6 +27,14 @@ except (ImportError, RuntimeError):
 
 
 class CacheFormatTests(unittest.TestCase):
+    def test_negative_phi_disk_isco(self):
+        for spin, inner in [(-1, 0), (-.99, .44327465), (0, 4.94948974),
+                            (.99, 7.97123722), (1, 8)]:
+            self.assertAlmostEqual(kerr_inner_radius(spin), inner, places=6)
+        for spin in (-1.1, 1.1, float('nan')):
+            with self.assertRaises(ValueError):
+                kerr_inner_radius(spin)
+
     def test_vertical_domain_metadata_is_backward_compatible_and_validated(self):
         with tempfile.TemporaryDirectory(dir=ROOT / 'temp') as directory:
             path = Path(directory) / 'disk.npy'
@@ -94,6 +103,22 @@ class CacheFormatTests(unittest.TestCase):
 
 @unittest.skipUnless(GPU_AVAILABLE, 'CuPy and a CUDA GPU are required')
 class MaterialBakeTests(unittest.TestCase):
+    def test_kerr_lut_stretches_all_channels_to_isco(self):
+        lut = generate_lut(-.99)
+        self.assertTrue(np.isfinite(lut).all())
+        self.assertTrue((lut[:, :, :3] > 0).all())
+        # Spin determines the physical texture bounds, not the normalized samples.
+        for spin in (0, .99):
+            np.testing.assert_array_equal(generate_lut(spin), lut)
+        n = lut.shape[1]
+        r = 6.349489 + (35-6.349489)*(np.arange(n)+.5)/n
+        np.testing.assert_allclose(lut[0, :, 0], 1.2*((r-6.349489)/.1)**(-.7), rtol=5e-5)
+        np.testing.assert_allclose(lut[0, :, 1], np.maximum(500, 18400*.8/(r-4.9495)), rtol=2e-6)
+        np.testing.assert_allclose(lut[0, :, 2], 30*(4/(r-4))**2, rtol=2e-6)
+        legacy = generate_lut()
+        self.assertTrue((legacy[0, :70, 0] == 0).all())
+        self.assertGreater(legacy[0, 70, 0], 0)
+
     def test_outer_flare_preserves_original_inner_disk_and_extends_outer_disk(self):
         settings = json.loads((ROOT / 'cfg/disk_material.json').read_text())
         settings.update(resolution=[64, 128, 16], envelope_mode='legacy_outer_flare',

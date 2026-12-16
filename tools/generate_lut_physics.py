@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Qianyv-Li8262
+import argparse
+import math
+from pathlib import Path
 import numpy as np
-import cupy as cp
-import os
+
 generation_source=r'''
+#define PROFILE_INNER 6.349489f
 __device__ __forceinline__ float fract(float x) { 
     return x - floorf(x); 
 }
@@ -120,7 +123,8 @@ __device__ float disk_density(float posz, float r_disk) {
     float vertical_density = expf(-fabsf(posz) / z_scale);
     
  
-    float radial_density = powf((r_disk-6.349489f) / 0.1f, -0.7f);
+    if (r_disk <= PROFILE_INNER) return 0.0f;
+    float radial_density = powf((r_disk-PROFILE_INNER) / 0.1f, -0.7f);
 
     //float sharp_noise = fbm_sharp((r_disk-6.349489f) * 1.5f); 
     float sharp_noise = 1.0f;
@@ -203,7 +207,17 @@ if (tid >= r_pixels * z_pixels) return;
 
 int r_pix = tid % r_pixels;
 int z_pix = tid / r_pixels;
+#ifdef KERR_PROFILE
+// Texture centers in [rho_ISCO, 35]. Sample the occupied part of the old
+// profile at the same fractional radius for all three material channels.
+// The first center avoids the density singularity at PROFILE_INNER.
+double span = (double)rmax - rmin;
+double rho = rmin + span * (r_pix + 0.5) / r_pixels;
+double u_radial = (rho - rmin) / span;
+float r_phys = (float)(PROFILE_INNER + ((double)rmax - PROFILE_INNER) * u_radial);
+#else
 float r_phys = rmin + (rmax - rmin) * (float)r_pix / (float)r_pixels;
+#endif
 float z_phys = (float)z_pix/(float)z_pixels*zmax;
 float density = disk_density(z_phys,r_phys);
 float temp = disk_temperature(r_phys);
@@ -221,13 +235,41 @@ out_array[u+3]=0.0f;
 '''
 
 
-array=cp.empty((50,1500,4),dtype=cp.float32)
-kernel = cp.RawKernel(generation_source, 'generateLutPhysics')
-kernel((293,),(256,),(array,cp.int32(1500),cp.int32(50),cp.float32(2.5),cp.float32(4.9495),cp.float32(35.0)))
-np_arr = array.get()
-base_path = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-cache_dir = os.path.join(base_path, 'cache')
-os.makedirs(cache_dir, exist_ok=True)
-np.save(os.path.join(cache_dir, 'disk_lut_for_mov_disk.npy'), np_arr)
-print("LUT 生成完成，形状:", np_arr.shape)
-print(np_arr[5:10,110:120,:])
+def kerr_inner_radius(a):
+    """Quasi-isotropic ISCO for the negative-phi disk, as in krnls/kerr.cuh."""
+    if not -1 <= a <= 1:
+        raise ValueError('KERR_A must be in [-1, 1]')
+    z1 = 1 + (1-a*a)**(1/3) * ((1+a)**(1/3) + (1-a)**(1/3))
+    z2 = math.sqrt(3*a*a + z1*z1)
+    r = 3 + z2 + math.copysign(math.sqrt(max(0, (3-z1)*(3+z1+2*z2))), a)
+    return 0.5 * (r-1 + math.sqrt(max(0, r*r-2*r+a*a)))
+
+
+def generate_lut(spin=None):
+    inner = 4.9495 if spin is None else kerr_inner_radius(spin)
+    import cupy as cp
+    nr, nz = 1500, 50
+    array = cp.empty((nz, nr, 4), dtype=cp.float32)
+    options = () if spin is None else ('-DKERR_PROFILE',)
+    kernel = cp.RawKernel(generation_source, 'generateLutPhysics', options=options)
+    kernel(((nr*nz+255)//256,), (256,), (array, cp.int32(nr), cp.int32(nz),
+           cp.float32(2.5), cp.float32(inner), cp.float32(35.0)))
+    return array.get()
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description='Generate the radial disk material LUT')
+    parser.add_argument('--spin', type=float, help='KERR_A in [-1, 1], negative for prograde. Omit for the old Schwarzschild profile.')
+    parser.add_argument('--output', type=Path)
+    args = parser.parse_args()
+    cache = Path(__file__).resolve().parents[1] / 'cache'
+    if args.spin is not None:
+        if not -1 <= args.spin <= 1:
+            parser.error('--spin must be in [-1, 1]')
+        cache /= 'kerr'
+        print(f'Kerr a={args.spin:+g}, rho_ISCO={kerr_inner_radius(args.spin):.7f}, rho_out=35')
+    path = args.output or cache / 'disk_lut_for_mov_disk.npy'
+    lut = generate_lut(args.spin)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    np.save(path, lut)
+    print('Saved', path, lut.shape)

@@ -166,11 +166,20 @@ def temperature_flare_radii(physical, hot, cool):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--settings', type=Path, default=ROOT / 'cfg/disk_material.json')
-    parser.add_argument('--output', type=Path, default=ROOT / 'cache/disk_native34_coefficients.npy')
+    parser.add_argument('--kerr', action='store_true', help='Use the ISCO-normalized material LUT in cache/kerr')
+    parser.add_argument('--output', type=Path)
     parser.add_argument('--seed', type=int, default=1919810, help='Independent cloud realization; default preserves A')
     parser.add_argument('--resolution', type=int, nargs=3, metavar=('R', 'Z', 'PHI'),
                         help='Override bake resolution without editing material settings')
     args = parser.parse_args()
+    cache = ROOT / ('cache/kerr' if args.kerr else 'cache')
+    if args.output is None:
+        args.output = cache / 'disk_native34_coefficients.npy'
+    physical_path = cache / 'disk_lut_for_mov_disk.npy'
+    if not physical_path.is_file():
+        spin = ' --spin -0.99' if args.kerr else ''
+        raise FileNotFoundError(f'Generate the radial physics LUT first: python tools/generate_lut_physics.py{spin}')
+    physical = np.load(physical_path)
     if not 0 <= args.seed <= 2147483624:
         parser.error('--seed must be in [0, 2147483624]')
     settings_bytes = args.settings.read_bytes()
@@ -189,7 +198,6 @@ def main():
     settings.setdefault('height_transition_start', 4.9495)
     settings.setdefault('outer_height_multiplier', 1.0)
     if 'height_temperature_start' in settings or 'height_temperature_end' in settings:
-        physical = np.load(ROOT / 'cache/disk_lut_for_mov_disk.npy')
         start, end = temperature_flare_radii(physical, settings['height_temperature_start'],
                                             settings['height_temperature_end'])
         settings['height_transition_start'], settings['height_transition_end'] = start, end
@@ -238,9 +246,6 @@ def main():
         raise ValueError('Invalid material settings: positive opacity/height, start < end, nonnegative noise strengths required')
     if args.output.suffix != '.npy':
         raise ValueError('--output must end in .npy')
-    physical_path = ROOT / 'cache/disk_lut_for_mov_disk.npy'
-    if not physical_path.is_file():
-        raise FileNotFoundError('Generate the radial physics LUT first: python tools/generate_lut_physics.py')
 
     scratch = ROOT / 'temp/native34_bake'
     scratch.mkdir(parents=True, exist_ok=True)
@@ -250,7 +255,6 @@ def main():
     sys.path.insert(0, str(ROOT))
     from helpers.cuda_tex import create_texture_array_2d
 
-    physical = np.load(physical_path)
     texture = create_texture_array_2d(cp.asarray(physical, np.float32), 4, (1, 1, 1, 1))
     core_path = ROOT / 'tools/data/disk_core_profile.json'
     profile_bytes = core_path.read_bytes()

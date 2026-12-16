@@ -6,6 +6,7 @@
 cache/disk_native34_coefficients.json
 cache/disk_native34_fine.json
 cache/disk_native34_b.json
+cache/kerr/
 !cache/color_lut2.npy
 !cache/prebaked_disk_noise_npgs.npy
 !docs/images/*.png

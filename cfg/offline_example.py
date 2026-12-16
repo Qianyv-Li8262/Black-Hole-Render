@@ -51,7 +51,7 @@ vx, vy, vz = 0.1574, 0.5873, 0
 
 # ========== 文件路径(相对于项目根目录) ==========
 skybox_path         = 'assets/starmap_random_2020_16k.exr'
-prebaked_disk_path  = 'cache/disk_native34_coefficients.npy'
+prebaked_disk_path  = 'cache/kerr/disk_native34_coefficients.npy' if USE_KERR else 'cache/disk_native34_coefficients.npy'
 # 用 python tools/prebake_disk_noise_npgs.py 生成旧厚云团后，可切换为
 # 同时设置 DISK_COEFFICIENTS=False、OPACITY_CHANGE=True
 # prebaked_disk_path = 'cache/prebaked_disk_clouds.npy'
@@ -84,7 +84,7 @@ SKYBOX_SCALE = 330.0  # 原离线星空曝光33的10倍
 DISK_LOOP_PERIOD = 0.0  # 0 关闭；试验值 40，此时每层年龄在 reference±20 间变化
 DISK_LOOP_REFERENCE_TIME = 20.0
 DISK_LOOP_EPOCH = 0.0  # A 在发光时刻 epoch 达到最大权重；B 错开半周期
-DISK_LOOP_TEXTURE_B = 'cache/disk_native34_b.npy'
+DISK_LOOP_TEXTURE_B = 'cache/kerr/disk_native34_b.npy' if USE_KERR else 'cache/disk_native34_b.npy'
 CAMERA_MOTION = 'free_fall'  # 壁纸改为 static，并设置 vx=vy=vz=0
 
 # Offline GPU scattering. Keep the path when toggling OPEN_SCATTER.
