@@ -442,7 +442,14 @@ transports linear RGB with grey bolometric frequency gain; scattered light uses
 the emitting fluid frame and keeps its RGB chromaticity between events.
 
 Each probe traces disk emission plus the previous complete epoch using midpoint
-volume samples and the configured RK method. The incident directions are future
+volume samples. The bake has its own CUDA integrator and follows the switches in
+`cfg/offline.py`. Verlet is the default and uses the RK2 disk step schedule.
+Set both `USE_VERLET` and `USE_RK4` to `False` for RK2. `USE_RK4=True` takes
+precedence and keeps the original fivefold step. The frozen snapshot needs no
+light-delay integration. Changing integrators requires a new bake directory
+for the new solver. Existing Thomson tables remain usable for rendering.
+
+The incident directions are future
 photon directions in the comoving radial/azimuthal/vertical basis. The fixed
 unpolarized Thomson phase function is `3 * (1 + cos(theta)**2) / (16 * pi)`.
 Its SH convolution weights are 1 for the monopole and 0.1 for each quadrupole

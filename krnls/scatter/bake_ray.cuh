@@ -3,6 +3,7 @@
 
 // Offline all-sky probes use disk.cu's isotropic coordinates and |p_t|=1.
 // The material is stationary during a solve, so only (x,p) need advancing.
+#ifndef USE_VERLET
 __device__ __forceinline__ void bake_rhs(float3 x, float3 p, float3 &dx, float3 &dp)
 {
     float r = length(x), u = 0.5f/r, a = 1.0f+u, h = r-0.5f;
@@ -41,6 +42,7 @@ __device__ __forceinline__ void bake_step(float3 &x, float3 &p, float step)
     float u = 0.5f/length(x), a = 1.0f + u;
     p = normalize(p) * (a*a*a/(1.0f-u));
 }
+#endif
 
 struct bake_scene {
     cudaTextureObject_t disk, color;
@@ -91,9 +93,44 @@ __device__ float3 bake_integrate(float3 pos, float3 p, float receiver_energy, co
     float3 rgb = make_float3(0, 0, 0);
     float tau = 0.0f;
     exhausted = false;
+#ifdef USE_VERLET
+    // Cache the initial radial force. Frozen probes don't need a light-delay clock.
+    float r = length(pos);
+    float u = 0.5f/r, a = 1.0f+u, t = r-0.5f;
+    float a2 = a*a, a4 = a2*a2;
+    float inv4 = 1.0f/a4;
+    float force = -a4*a*(2.0f-u)/(t*t*t);
+#endif
     for (int s = 0; s < maxstep; ++s) {
         float3 start = pos;
+#ifdef USE_VERLET
+        float zone = 1.0f;
+        if (r > 4.5f && r < 37.0f && fabsf(pos.z) < DISK_HALF_EXTENT + 0.5f)
+            zone = 0.05f + 0.0375f*pos.z*pos.z;
+        float h = step * fminf(50.0f, fmaxf(0.005f, r-0.54f)) * zone;
+#ifdef PHOTON_RING_OPT
+        float dist = fabsf(r-1.866025f);
+        h *= 0.05f + 0.95f*dist/(dist+0.12f);
+#endif
+        // Convert the RK2 affine step to optical parameter, then kick, drift, kick.
+        h *= inv4;
+        float3 p_half = fma_3s3(pos, 0.5f*h*force, p);
+        pos = fma_3s3(p_half, h, pos);
+        r = length(pos);
+        if (r < 0.55f) return rgb;
+
+        u = 0.5f/r;
+        a = 1.0f+u;
+        t = r-0.5f;
+        a2 = a*a;
+        a4 = a2*a2;
+        inv4 = 1.0f/a4;
+        force = -a4*a*(2.0f-u)/(t*t*t);
+        p = fma_3s3(pos, 0.5f*h*force, p_half);
+#else
         bake_step(pos, p, step);
+        float r = length(pos);
+#endif
         float3 mid = (pos+start)*0.5f;
         float rho2 = mid.x*mid.x + mid.y*mid.y;
         if (rho2 > 24.4974f && rho2 < 1225.0f && fabsf(mid.z) < DISK_HALF_EXTENT) {
@@ -109,7 +146,6 @@ __device__ float3 bake_integrate(float3 pos, float3 p, float receiver_energy, co
             float weight = bh_transfer::emission_weight(tau, extinction, dl);
             rgb = fma_3s3(make_float3(emission.x, emission.y, emission.z), weight, rgb);
         }
-        float r = length(pos);
         if (!isfinite(r)) return make_float3(r, r, r);
         if (r < 0.55f || r > 140.0f) return rgb;
     }

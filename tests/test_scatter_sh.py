@@ -1,11 +1,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""CUDA checks for the scatter SH basis, phase convolution and table packing."""
+"""CUDA checks for scatter ray integration, SH projection and table packing."""
+import json
 from pathlib import Path
+import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
-from bake_scatter import quadrature
+import cfg
+from bake_scatter import main, quadrature
 from scatter_table import ScatterTable, pack_sh, table_shape
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -64,6 +69,40 @@ class ScatterHarmonicsTests(unittest.TestCase):
         y = self.basis(q)
         gram = y.T @ (y * q[:, 3:4].astype(np.float64))
         np.testing.assert_allclose(gram, np.eye(COUNT), atol=2e-5)
+
+    def test_bake_integrators_and_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            disk = np.empty((4, 4, 8, 4), np.float32)
+            disk[...] = (.05, 4500., .04, 0.)
+            np.save(root / 'disk.npy', disk)
+            (root / 'disk.json').write_text(json.dumps(dict(format='native34-coefficients-v1')))
+            np.save(root / 'lut.npy', np.ones((2, 16, 3), np.float32))
+            settings = SimpleNamespace(kernel_path='krnls/disk.cu', DISK_COEFFICIENTS=True,
+                                       prebaked_disk_path=str(root / 'disk.npy'),
+                                       color_lut_path=str(root / 'lut.npy'), start_t=5.,
+                                       step=.02, maxstep=8000, USE_VERLET=True, USE_RK4=False)
+            argv = ['bake_scatter.py', '--grid', '4', '2', '4', '--directions', '32',
+                    '--resume-latest', '--epochs', '2', '--output']
+            tables = {}
+            with patch.object(cfg, 'offline', settings, create=True):
+                for mode in ('verlet', 'rk2', 'rk4'):
+                    settings.USE_RK4 = mode == 'rk4'
+                    settings.USE_VERLET = mode != 'rk2'
+                    with patch('sys.argv', argv + [str(root / mode)]):
+                        main()
+                    folder = root / mode / 'epoch_0002'
+                    info = json.loads((folder / 'epoch.json').read_text())
+                    self.assertEqual(info['integrator'], mode)
+                    self.assertEqual(info['truncated_rays'], 0)
+                    tables[mode] = np.load(folder / 'table.npy').astype(np.float32)
+                    self.assertGreater(float(tables[mode].max()), 0.)
+                settings.USE_RK4 = False
+                with patch('sys.argv', argv + [str(root / 'rk2')]):
+                    with self.assertRaisesRegex(ValueError, 'Cannot resume rk2.*verlet'):
+                        main()
+            relative = np.linalg.norm(tables['verlet'] - tables['rk2']) / np.linalg.norm(tables['rk2'])
+            self.assertLess(relative, .01)
 
     def test_lookup_matches_angular_thomson_integral_for_each_rgb_channel(self):
         q = quadrature(256, 2)

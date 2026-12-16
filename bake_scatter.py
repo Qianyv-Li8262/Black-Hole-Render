@@ -48,7 +48,7 @@ def arguments():
     p.add_argument("--keep-epochs", action="store_true", help="Keep every completed epoch instead of rolling checkpoints")
     p.add_argument("--chunk", type=int, help="Cells per launch (default up to 16384 cells and 4M rays)")
     p.add_argument("--time", type=float, help="Frozen coordinate time (default cfg.start_t)")
-    p.add_argument("--step", type=float, help="Base RK step (default cfg.step)")
+    p.add_argument("--step", type=float, help="Base ray step (default cfg.step)")
     p.add_argument("--maxstep", type=int, help="Ray integration budget (default cfg.maxstep)")
     p.add_argument("--output", type=Path, default=ROOT / "output_frames/scatter_thomson")
     resume = p.add_mutually_exclusive_group()
@@ -183,16 +183,28 @@ def bake(args, cp):
     revision = solver_revision()
     options = [f"-DSCATTER_SOURCE_ID=0x{revision[:8]}u", "-DDISK_SCATTER", "-DDISK_COEFFICIENTS", "-DNO_DEPTH_JITTER",
                f"-DDISK_HALF_EXTENT={scene['vertical_half_extent']}f", f"-I{ROOT / 'krnls'}", "-use_fast_math"]
-    for flag in ("USE_RK4", "PHOTON_RING_OPT", "ACCRE_DISK_DOPPLER_FOLLOW_BKGD"):
+    if getattr(cfg, "USE_RK4", False):
+        options.append("-DUSE_RK4")
+        integrator = "rk4"
+    elif getattr(cfg, "USE_VERLET", True):
+        options.append("-DUSE_VERLET")
+        integrator = "verlet"
+    else:
+        integrator = "rk2"
+    for flag in ("PHOTON_RING_OPT", "ACCRE_DISK_DOPPLER_FOLLOW_BKGD"):
         if getattr(cfg, flag, False):
             options.append("-D" + flag)
     settings = dict(format=FORMAT, solver_revision=revision, scene=scene, grid=args.grid, order=2, directions=args.directions,
                     phase=PHASE, albedo=args.albedo, time=float(instant), step=float(step), maxstep=int(maxstep),
-                    rk4=bool(getattr(cfg, "USE_RK4", False)), photon_ring=bool(getattr(cfg, "PHOTON_RING_OPT", False)))
+                    integrator=integrator, rk4=integrator == "rk4", photon_ring=bool(getattr(cfg, "PHOTON_RING_OPT", False)))
     first = 1
     previous_path = latest_epoch(args.output) if args.resume_latest else args.resume
     if previous_path:
         meta = epoch_info(previous_path)
+        previous_integrator = meta.get("integrator", "rk4" if meta.get("rk4") else "rk2")
+        if previous_integrator != integrator:
+            raise ValueError(f"Cannot resume {previous_integrator} scatter table with {integrator}. "
+                             "Start a new bake in a separate output directory.")
         # First epoch contains only direct incident light and can seed another albedo.
         changeable = {"albedo"} if meta["epoch"] == 1 and not args.resume_latest else set()
         if any(meta.get(k) != v for k, v in settings.items() if k not in changeable):
