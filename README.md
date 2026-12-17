@@ -1,6 +1,15 @@
-![Current render with background Doppler](docs/images/frame_00001.png)
-![](docs/images/frame_00002.png)
-![](docs/images/frame_00003.png)
+[![赤晓 · Red Dawn](docs/images/kerr-rise.webp)](docs/images/4k/kerr-rise.png)
+
+[![月下潮 · Below the disk](docs/images/kerr-edge.webp)](docs/images/4k/kerr-edge.png)
+
+[![长夜 · Wide field](docs/images/kerr-night.webp)](docs/images/4k/kerr-night.png)
+
+[![焰幕 · Inner disk](docs/images/kerr-veil.webp)](docs/images/4k/kerr-veil.png)
+
+[![星河之眼 · Lensed Milky Way](docs/images/kerr-halo.webp)](docs/images/4k/kerr-halo.png)
+
+点击预览图查看原图 · [Browse all five 4K PNGs (3840 × 2160)](docs/images/4k/)
+
 ## A simple CUDA black-hole renderer
 
 A lightweight CUDA renderer with single-GPU, hybrid GPU/CPU, and realtime
