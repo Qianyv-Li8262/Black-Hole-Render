@@ -497,7 +497,7 @@ blackholekernel(cudaSurfaceObject_t raw_img, cudaTextureObject_t tex_obj, cudaTe
                     rates = next;
                     break;
                 }
-                if (!(r > horizon) || r >= outer) break;
+                if (!(r > horizon) || (r >= outer && q*v >= 0.0f)) break;
                 continue;
             }
 #ifdef RAND_SAMP_DISK
@@ -827,7 +827,8 @@ blackholekernel(cudaSurfaceObject_t raw_img, cudaTextureObject_t tex_obj, cudaTe
             }
 
 #ifndef USE_KERR
-            if (r < 0.55f || r > 140.0f) {
+            // Beyond the outer radius only outgoing rays have escaped: the camera may sit there.
+            if (r < 0.55f || (r > 140.0f && cam_pos * p >= 0.0f)) {
                 flag = false;
             }
 #endif

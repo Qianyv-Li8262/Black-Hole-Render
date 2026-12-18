@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import platform
+import sys
 import time
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -52,6 +55,63 @@ def test_params(flags: render_cpu.RenderFlag, maxstep: int = 320) -> render_cpu.
         frames=1,
         flags=flags,
     )
+
+
+def clear_scene() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    sky = np.ones((4, 8, 4), dtype=np.float32)
+    lut = np.ones((2, 8, 4), dtype=np.float32)
+    empty = np.zeros((8, 8, 8, 4), dtype=np.float32)
+    empty[..., 1] = 5000.0
+    return sky, empty, lut
+
+
+def shadow_params(radius: float, flags: render_cpu.RenderFlag) -> render_cpu.RenderParams:
+    """Look at the hole, with the focal length scaled to keep its apparent size."""
+    position = np.array((28.0, -44.0, 9.0))
+    position *= radius / np.linalg.norm(position)
+    x, y, z = position
+    forward, right, up = render_cpu._camera_vectors(np.arctan2(-y, -x), np.arctan2(-z, np.hypot(x, y)), 0.0)
+    return render_cpu.RenderParams(
+        time=0.0, camera_position=tuple(position), forward=forward, right=right, up=up,
+        physwidth=3.2, physheight=1.8, focal_length=0.1 * radius, step=0.02, maxstep=4000,
+        jitternum=1, flags=flags | render_cpu.RenderFlag.DISK_COEFFICIENTS,
+    )
+
+
+class CameraOutsideEscapeRadiusTests(unittest.TestCase):
+    def test_shadow_survives_beyond_the_escape_radius(self) -> None:
+        native = render_cpu._native_module()
+        for backend in ("_render_new_scalar_reference", "render_new"):
+            pixels = []
+            for radius in (130.0, 150.0, 200.0):
+                params = shadow_params(radius, render_cpu.RenderFlag(0))._native()
+                image = getattr(native, backend)(160, 90, *clear_scene(), params, 32, 8, 0)
+                pixels.append(int((image[..., 0] < 0.5).sum()))
+            with self.subTest(backend=backend, pixels=pixels):
+                self.assertGreater(pixels[0], 1000)
+                np.testing.assert_allclose(pixels, pixels[0], rtol=0.03)
+
+
+class ConfigFlagTests(unittest.TestCase):
+    def test_every_cpu_switch_reaches_the_kernel(self) -> None:
+        base = dict(NO_DEPTH_JITTER=True, NO_BKGD_DOPPLER=True)
+        self.assertEqual(render_cpu.flags_from_config(SimpleNamespace(**base)), 0)
+        self.assertEqual(
+            render_cpu.flags_from_config(SimpleNamespace()),
+            render_cpu.RenderFlag.DEPTH_JITTER | render_cpu.RenderFlag.BACKGROUND_DOPPLER,
+        )
+        for name, flag in (
+            ("PHOTON_RING_OPT", render_cpu.RenderFlag.PHOTON_RING_OPTIMIZATION),
+            ("ACCRE_DISK_DOPPLER_FOLLOW_BKGD", render_cpu.RenderFlag.DISK_DOPPLER_FOLLOW_BACKGROUND),
+            ("USE_RK4", render_cpu.RenderFlag.USE_RK4),
+        ):
+            self.assertEqual(render_cpu.flags_from_config(SimpleNamespace(**base, **{name: True})), flag)
+
+    def test_kerr_config_is_rejected(self) -> None:
+        offline = SimpleNamespace(USE_KERR=True, DISK_LOOP_PERIOD=0.0)
+        with patch.dict(sys.modules, {"cfg.offline": offline}), patch("cfg.offline", offline, create=True):
+            with self.assertRaisesRegex(ValueError, "Kerr"):
+                render_cpu.run_full_resolution_low_ssaa_test()
 
 
 class Avx2RendererTests(unittest.TestCase):
@@ -105,6 +165,20 @@ class Avx2RendererTests(unittest.TestCase):
         scalar, avx2, _, _ = self.render_pair(test_params(flags, maxstep=80))
         self.assertTrue(np.isfinite(avx2).all())
         np.testing.assert_allclose(avx2, scalar, rtol=5e-4, atol=5e-5)
+
+    def test_captured_lanes_stay_captured_while_the_packet_runs(self) -> None:
+        # White sky, empty disk: every pixel is sky (1) or shadow (0). Packets on
+        # the shadow edge keep stepping long after some of their rays fell in.
+        sky, empty, lut = clear_scene()
+        for flags in (render_cpu.RenderFlag(0), render_cpu.RenderFlag.USE_RK4):
+            params = shadow_params(53.0, flags)._native()
+            args = (160, 90, sky, empty, lut, params, 32, 8, 0)
+            scalar = self.native._render_new_scalar_reference(*args)[..., 0]
+            self.assertGreater(int((scalar < 0.5).sum()), 1000)
+            for backend in ("render_new", "_render_new_avx2_accurate", "_render_new_avx2_full_math"):
+                with self.subTest(flags=flags, backend=backend):
+                    packet = getattr(self.native, backend)(*args)[..., 0]
+                    np.testing.assert_allclose(packet, scalar, atol=1e-5)
 
     def test_dark_material_blocks_background_without_emitting(self) -> None:
         background = np.ones((4, 8, 4), dtype=np.float32)

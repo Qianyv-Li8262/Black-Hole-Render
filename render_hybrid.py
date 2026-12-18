@@ -63,6 +63,18 @@ def disk_loop_settings() -> tuple[float, float, float]:
     return period, reference, epoch
 
 
+def write_frame(path: Path, bgr: np.ndarray) -> None:
+    """Publish a PNG atomically: the scheduler treats any existing frame as done."""
+
+    partial = path.with_name(f".{path.stem}.partial.png")
+    try:
+        if not cv2.imwrite(str(partial), bgr):
+            raise RuntimeError(f"Failed to write {path}")
+        os.replace(partial, path)
+    finally:
+        partial.unlink(missing_ok=True)
+
+
 class FrameScheduler:
     """Thread-safe, lowest-frame-first scheduler shared by GPU workers."""
 
@@ -70,6 +82,7 @@ class FrameScheduler:
         self.status = np.full(total_frames, PENDING, dtype=np.int8)
         self.lock = threading.Lock()
         self.errors: list[tuple[str, int, str]] = []
+        self.stopped = False
 
         if not overwrite:
             for frame_idx in range(1, total_frames + 1):
@@ -80,11 +93,16 @@ class FrameScheduler:
     def claim(self) -> int | None:
         with self.lock:
             pending = np.flatnonzero(self.status == PENDING)
-            if pending.size == 0:
+            if self.stopped or pending.size == 0:
                 return None
             frame_idx = int(pending[0])
             self.status[frame_idx] = RUNNING
             return frame_idx + 1
+
+    def stop(self) -> None:
+        """Hand out no more frames; workers finish the one they hold."""
+        with self.lock:
+            self.stopped = True
 
     def finish(self, frame_idx: int) -> None:
         with self.lock:
@@ -360,8 +378,7 @@ class GpuRenderer:
         rgba = cp.asnumpy(self.current_frame.reshape((self.h, self.w, 4)))
         bgr = cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGR)
         path = self.output_dir / f"frame_{frame_idx:05d}.png"
-        if not cv2.imwrite(str(path), bgr):
-            raise RuntimeError(f"Failed to write {path}")
+        write_frame(path, bgr)
         elapsed = time.perf_counter() - started
         print(
             f"[GPU {self.gpu_id}] frame {frame_idx:05d}/{cfg.total_frames:05d} "
@@ -407,23 +424,7 @@ class CpuRenderer:
         self.color_lut = self._as_gpu_half_texture(np.load(BASE_PATH / cfg.color_lut_path))
 
         self.forward, self.right, self.up = GpuRenderer._camera_axes()
-        self.flags = self.cpu.RenderFlag(0)
-        if getattr(cfg,"DISK_COEFFICIENTS",False):
-            self.flags |= self.cpu.RenderFlag.DISK_COEFFICIENTS
-        if cfg.USE_RK4:
-            self.flags |= self.cpu.RenderFlag.USE_RK4
-        if not cfg.NO_DEPTH_JITTER:
-            self.flags |= self.cpu.RenderFlag.DEPTH_JITTER
-        if cfg.RAND_SAMP_DISK:
-            self.flags |= self.cpu.RenderFlag.RAND_SAMP_DISK
-        if getattr(cfg, "OPACITY_CHANGE", False):
-            self.flags |= self.cpu.RenderFlag.OPACITY_CHANGE
-        if not cfg.NO_BKGD_DOPPLER:
-            self.flags |= self.cpu.RenderFlag.BACKGROUND_DOPPLER
-        if getattr(cfg, "PHOTON_RING_OPT", False):
-            self.flags |= self.cpu.RenderFlag.PHOTON_RING_OPTIMIZATION
-        if getattr(cfg, "ACCRE_DISK_DOPPLER_FOLLOW_BKGD", False):
-            self.flags |= self.cpu.RenderFlag.DISK_DOPPLER_FOLLOW_BACKGROUND
+        self.flags = self.cpu.flags_from_config(cfg)
 
         self.postprocess = self.cpu.PostprocessParams(
             bloom_threshold=float(getattr(cfg, "BLOOM_THRESHOLD", 7.0)),
@@ -463,8 +464,7 @@ class CpuRenderer:
             workers=self.cpu_cores,
         )
         path = self.output_dir / f"frame_{frame_idx:05d}.png"
-        if not cv2.imwrite(str(path), cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGR)):
-            raise RuntimeError(f"Failed to write {path}")
+        write_frame(path, cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGR))
         elapsed = time.perf_counter() - started
         print(
             f"[CPU] frame {frame_idx:05d}/{cfg.total_frames:05d} "
@@ -614,21 +614,27 @@ def main() -> int:
         )
     for thread in threads:
         thread.start()
-    for thread in threads:
-        thread.join()
+    try:
+        for thread in threads:
+            thread.join()
+    except KeyboardInterrupt:
+        scheduler.stop()
+        print("Interrupted: finishing the frames in progress. Run again to resume.", file=sys.stderr)
+        for thread in threads:
+            thread.join()
 
     summary = scheduler.summary()
     print(f"Render summary: {summary}")
     finish_manifest(
         manifest_path,
-        "failed" if scheduler.errors else "complete",
+        "failed" if scheduler.errors else "interrupted" if scheduler.stopped else "complete",
         {"summary": summary},
     )
     if scheduler.errors:
         for worker_name, frame_idx, error in scheduler.errors:
             print(f"\n{worker_name}, frame {frame_idx:05d} error:\n{error}", file=sys.stderr)
         return 1
-    return 0
+    return 130 if scheduler.stopped else 0
 
 
 if __name__ == "__main__":

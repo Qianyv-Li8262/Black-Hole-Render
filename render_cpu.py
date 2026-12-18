@@ -335,6 +335,27 @@ def _as_gpu_half_texture(texture: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(np.asarray(texture, dtype=np.float16), dtype=np.float32)
 
 
+def flags_from_config(config) -> RenderFlag:
+    """Translate cfg/offline.py switches; shared with the hybrid CPU worker."""
+
+    flags = RenderFlag(0)
+    for name, flag in (
+        ("DISK_COEFFICIENTS", RenderFlag.DISK_COEFFICIENTS),
+        ("USE_RK4", RenderFlag.USE_RK4),
+        ("RAND_SAMP_DISK", RenderFlag.RAND_SAMP_DISK),
+        ("OPACITY_CHANGE", RenderFlag.OPACITY_CHANGE),
+        ("PHOTON_RING_OPT", RenderFlag.PHOTON_RING_OPTIMIZATION),
+        ("ACCRE_DISK_DOPPLER_FOLLOW_BKGD", RenderFlag.DISK_DOPPLER_FOLLOW_BACKGROUND),
+    ):
+        if getattr(config, name, False):
+            flags |= flag
+    if not getattr(config, "NO_DEPTH_JITTER", False):
+        flags |= RenderFlag.DEPTH_JITTER
+    if not getattr(config, "NO_BKGD_DOPPLER", False):
+        flags |= RenderFlag.BACKGROUND_DOPPLER
+    return flags
+
+
 def run_full_resolution_low_ssaa_test() -> Path:
     """Render and save one full-resolution cfg/offline.py frame at low SSAA."""
 
@@ -344,6 +365,8 @@ def run_full_resolution_low_ssaa_test() -> Path:
         raise RuntimeError("The CPU image test needs opencv-python (`pip install opencv-python`).") from error
     from cfg import offline as config
     from scatter_table import scatter_enabled
+    if getattr(config, "USE_KERR", False):
+        raise ValueError("Kerr tracing requires a GPU renderer. Set USE_KERR=False for CPU rendering.")
     if scatter_enabled(config):
         raise ValueError("Scatter tables require a GPU disk renderer")
     loop_period = float(config.DISK_LOOP_PERIOD)
@@ -364,19 +387,7 @@ def run_full_resolution_low_ssaa_test() -> Path:
     color_lut = _as_gpu_half_texture(np.load(_ROOT / config.color_lut_path))
     forward, right, up = _camera_vectors(config.cam_yaw, config.cam_pitch, config.cam_roll)
 
-    flags = RenderFlag(0)
-    if getattr(config,"DISK_COEFFICIENTS",False):
-        flags |= RenderFlag.DISK_COEFFICIENTS
-    if getattr(config, "USE_RK4", False):
-        flags |= RenderFlag.USE_RK4
-    if not getattr(config, "NO_DEPTH_JITTER", False):
-        flags |= RenderFlag.DEPTH_JITTER
-    if getattr(config, "RAND_SAMP_DISK", False):
-        flags |= RenderFlag.RAND_SAMP_DISK
-    if getattr(config, "OPACITY_CHANGE", False):
-        flags |= RenderFlag.OPACITY_CHANGE
-    if not getattr(config, "NO_BKGD_DOPPLER", False):
-        flags |= RenderFlag.BACKGROUND_DOPPLER
+    flags = flags_from_config(config)
 
     params = RenderParams(
         time=float(config.start_t),

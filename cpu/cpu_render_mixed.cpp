@@ -85,6 +85,12 @@ static inline float3x8 v3_mul(float3x8 value, __m256 scalar)
     return {_mm256_mul_ps(value.x, scalar), _mm256_mul_ps(value.y, scalar), _mm256_mul_ps(value.z, scalar)};
 }
 
+static inline float3x8 v3_select(__m256 mask, float3x8 when_true, float3x8 when_false)
+{
+    return {v8_select(mask, when_true.x, when_false.x), v8_select(mask, when_true.y, when_false.y),
+            v8_select(mask, when_true.z, when_false.z)};
+}
+
 static inline __m256 v3_dot(float3x8 a, float3x8 b)
 {
     return _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(a.x, b.x), _mm256_mul_ps(a.y, b.y)), _mm256_mul_ps(a.z, b.z));
@@ -317,6 +323,7 @@ static void render_one_tile_mixed(float *raw, const Texture2D &background, const
 
                 for (int step_index = 0; step_index < params.maxstep && any_lane(active); ++step_index) {
                     const float3x8 prev_pos = cam_pos;
+                    const float3x8 prev_p = p;
                     const __m256 prev_dt = delta_t;
 
                     if (use_rk4) {
@@ -465,12 +472,16 @@ static void render_one_tile_mixed(float *raw, const Texture2D &background, const
                         delta_t = _mm256_add_ps(delta_t, _mm256_mul_ps(current_step, k_t2));
                     }
 
+                    // Freeze finished lanes. A captured ray that kept integrating could cross
+                    // r = 0.5 and come back out, and would then be composited as escaped.
+                    cam_pos = v3_select(active, cam_pos, prev_pos);
+                    delta_t = v8_select(active, delta_t, prev_dt);
                     radius = v3_length(cam_pos);
                     u = _mm256_div_ps(one, _mm256_mul_ps(v8(2.0f), radius));
                     upl = _mm256_add_ps(one, u);
                     umi = _mm256_sub_ps(one, u);
                     n = _mm256_div_ps(_mm256_mul_ps(_mm256_mul_ps(upl, upl), upl), umi);
-                    p = v3_mul(v3_normalize(p), n);
+                    p = v3_select(active, v3_mul(v3_normalize(p), n), prev_p);
 
                     float3x8 disk_pos;
                     __m256 disk_time;
@@ -571,9 +582,12 @@ static void render_one_tile_mixed(float *raw, const Texture2D &background, const
                         accumulated = load4(accum_x, accum_y, accum_z, accum_w);
                     }
 
+                    // Beyond the outer radius only outgoing rays have escaped: the camera may sit there.
+                    const __m256 inside = _mm256_or_ps(_mm256_cmp_ps(radius, v8(140.0f), _CMP_LE_OQ),
+                                                        _mm256_cmp_ps(v3_dot(cam_pos, p), zero, _CMP_LT_OQ));
                     active = _mm256_and_ps(active,
                                            _mm256_and_ps(_mm256_and_ps(_mm256_cmp_ps(radius, v8(0.55f), _CMP_GE_OQ),
-                                                                       _mm256_cmp_ps(radius, v8(140.0f), _CMP_LE_OQ)),
+                                                                       inside),
                                                          _mm256_cmp_ps(accumulated.w, v8(has_flag(params, DISK_COEFFICIENTS) ? 1e30f : (opacity_change ? 9.21034037f : 4.60517019f)), _CMP_LE_OQ)));
                 }
 
