@@ -79,6 +79,49 @@ class HybridLoopTests(unittest.TestCase):
                 hybrid.main()
             self.assertEqual(error.exception.code, 2)
 
+    def test_interrupted_png_write_is_not_mistaken_for_a_finished_frame(self):
+        path = self.output / 'frame_00001.png'
+        image = np.zeros((2, 4, 3), np.uint8)
+        def truncated(name, _):
+            Path(name).write_bytes(b'half a PNG')
+            raise KeyboardInterrupt
+        with patch.object(hybrid.cv2, 'imwrite', truncated), self.assertRaises(KeyboardInterrupt):
+            hybrid.write_frame(path, image)
+        self.assertEqual(hybrid.FrameScheduler(1, self.output, False).summary()['pending'], 1)
+        hybrid.write_frame(path, image)
+        self.assertEqual(cv2.imread(str(path)).shape, (2, 4, 3))
+        self.assertEqual([item.name for item in self.output.iterdir()], ['frame_00001.png'])
+
+    def test_ctrl_c_stops_after_the_current_frame_and_records_it(self):
+        started, release, claims = threading.Event(), threading.Event(), []
+        def worker(gpu_id, scheduler, time_step, output_dir):
+            while (frame := scheduler.claim()) is not None:
+                claims.append(frame)
+                started.set()
+                release.wait(timeout=10)
+                scheduler.finish(frame)
+        real_join, real_stop = threading.Thread.join, hybrid.FrameScheduler.stop
+        def join(thread, timeout=None):
+            if not release.is_set():
+                self.assertTrue(started.wait(timeout=10))
+                raise KeyboardInterrupt
+            real_join(thread, timeout)
+        def stop(scheduler):
+            real_stop(scheduler)
+            release.set()
+        cuda = MagicMock()
+        cuda.cuda.runtime.getDeviceCount.return_value = 1
+        with patch.multiple(hybrid.cfg, DISK_LOOP_PERIOD=0., output_dir=str(self.output), total_frames=50), \
+                patch.object(hybrid, 'cp', cuda), patch.object(hybrid, 'worker', worker), \
+                patch.object(threading.Thread, 'join', join), \
+                patch.object(hybrid.FrameScheduler, 'stop', stop), \
+                patch.object(sys, 'argv', ['render_hybrid.py', '--time-step', '.5']):
+            self.assertEqual(hybrid.main(), 130)
+        self.assertEqual(claims, [1])
+        manifest = json.loads(next(self.output.glob('run_*.json')).read_text())
+        self.assertEqual(manifest['status'], 'interrupted')
+        self.assertEqual(manifest['summary'], dict(pending=49, running=0, done=1, failed=0))
+
     def test_skybox_rejects_png(self):
         sky = self.output / 'sky.png'
         self.assertTrue(cv2.imwrite(str(sky), np.zeros((2, 4, 3), np.uint8)))
