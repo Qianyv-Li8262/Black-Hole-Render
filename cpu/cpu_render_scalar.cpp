@@ -254,7 +254,8 @@ void render_one_tile_scalar(float *raw, const Texture2D &background, const Textu
                             trace = false;
                     }
 
-                    if (radius < 0.55f || radius > 140.0f)
+                    // Beyond the outer radius only outgoing rays have escaped: the camera may sit there.
+                    if (radius < 0.55f || (radius > 140.0f && cam_pos * p >= 0.0f))
                         trace = false;
                 }
 

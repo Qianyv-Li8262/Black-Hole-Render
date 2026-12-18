@@ -88,6 +88,12 @@ static inline float3x16 v3_mul(float3x16 value, __m512 scalar)
     return {_mm512_mul_ps(value.x, scalar), _mm512_mul_ps(value.y, scalar), _mm512_mul_ps(value.z, scalar)};
 }
 
+static inline float3x16 v3_select(__m512 mask, float3x16 when_true, float3x16 when_false)
+{
+    return {v16_select(mask, when_true.x, when_false.x), v16_select(mask, when_true.y, when_false.y),
+            v16_select(mask, when_true.z, when_false.z)};
+}
+
 static inline __m512 v3_dot(float3x16 a, float3x16 b)
 {
     return _mm512_add_ps(_mm512_add_ps(_mm512_mul_ps(a.x, b.x), _mm512_mul_ps(a.y, b.y)), _mm512_mul_ps(a.z, b.z));
@@ -596,6 +602,7 @@ void render_one_tile_avx512(float *raw, const Texture2D &background, const Textu
 
                 for (int step_index = 0; step_index < params.maxstep && any_lane(active); ++step_index) {
                     const float3x16 prev_pos = cam_pos;
+                    const float3x16 prev_p = p;
                     const __m512 prev_dt = delta_t;
 
                     if (use_rk4) {
@@ -744,12 +751,16 @@ void render_one_tile_avx512(float *raw, const Texture2D &background, const Textu
                         delta_t = _mm512_add_ps(delta_t, _mm512_mul_ps(current_step, k_t2));
                     }
 
+                    // Freeze finished lanes. A captured ray that kept integrating could cross
+                    // r = 0.5 and come back out, and would then be composited as escaped.
+                    cam_pos = v3_select(active, cam_pos, prev_pos);
+                    delta_t = v16_select(active, delta_t, prev_dt);
                     radius = v3_length(cam_pos);
                     u = _mm512_div_ps(one, _mm512_mul_ps(v16(2.0f), radius));
                     upl = _mm512_add_ps(one, u);
                     umi = _mm512_sub_ps(one, u);
                     n = _mm512_div_ps(_mm512_mul_ps(_mm512_mul_ps(upl, upl), upl), umi);
-                    p = v3_mul(v3_normalize(p), n);
+                    p = v3_select(active, v3_mul(v3_normalize(p), n), prev_p);
 
                     float3x16 disk_pos;
                     __m512 disk_time;
@@ -857,9 +868,12 @@ void render_one_tile_avx512(float *raw, const Texture2D &background, const Textu
                         accumulated = v4_select(in_disk, updated, accumulated);
                     }
 
+                    // Beyond the outer radius only outgoing rays have escaped: the camera may sit there.
+                    const __m512 inside = _mm512_or_ps(v16_cmp_ps(radius, v16(140.0f), _CMP_LE_OQ),
+                                                        v16_cmp_ps(v3_dot(cam_pos, p), zero, _CMP_LT_OQ));
                     active = _mm512_and_ps(active,
                                            _mm512_and_ps(_mm512_and_ps(v16_cmp_ps(radius, v16(0.55f), _CMP_GE_OQ),
-                                                                       v16_cmp_ps(radius, v16(140.0f), _CMP_LE_OQ)),
+                                                                       inside),
                                                          v16_cmp_ps(accumulated.w, v16(has_flag(params, DISK_COEFFICIENTS) ? 1e30f : (opacity_change ? 9.21034037f : 4.60517019f)), _CMP_LE_OQ)));
                 }
 
